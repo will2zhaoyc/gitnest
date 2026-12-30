@@ -181,3 +181,10 @@ bash scripts/demo-repo.sh ~/LeoWorkspace/scratch/gitnest-demo-03
 ---
 
 产品名：**GitNest**（bundle id `dev.gitnest.app`），版本 0.3.0。
+
+- GitHub: <https://github.com/will2zhaoyc/gitnest>
+- Releases: <https://github.com/will2zhaoyc/gitnest/releases>
+
+## License
+
+[MIT](./LICENSE) © 2026 Leo
