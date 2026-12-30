@@ -3431,9 +3431,9 @@ tr.diff-del > td.diff-num {
 /* 打开仓库弹窗细节 */
 .open-repo-error { display: flex; align-items: flex-start; gap: 7px; }
 .open-repo-error svg { flex-shrink: 0; margin-top: 2px; }
-.open-repo-recent-list { display: flex; flex-direction: column; gap: 4px; max-height: 168px; overflow-y: auto; }
+.open-repo-recent-list { display: flex; flex-direction: column; gap: 4px; max-height: 196px; overflow-y: auto; }
 .open-repo-recent-item {
-  display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px;
+  display: flex; align-items: center; justify-content: flex-start; gap: 8px; width: 100%; padding: 6px 10px;
   border-radius: 6px; background: var(--bg-elev); border: 1px solid var(--border); text-align: left; color: var(--text);
 }
 .open-repo-recent-item:hover { background: var(--bg-hover); }
