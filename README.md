@@ -98,6 +98,8 @@ cd src-tauri && cargo test
 - `src-tauri/target/release/bundle/macos/GitNest.app`
 - `src-tauri/target/release/bundle/dmg/GitNest_0.1.0_aarch64.dmg`
 
+本机已经构建好的一份拷贝放在项目根目录的 `out/`：`out/GitNest.app`、`out/GitNest_0.1.0_aarch64.dmg`，以及源码归档 `out/GitNest-0.1.0-source.tar.gz`。
+
 > 本地构建未做 Apple Developer ID 签名与公证，首次打开如被 Gatekeeper 拦截，可右键 → 打开，或执行
 > `xattr -dr com.apple.quarantine /Applications/GitNest.app`。
 
