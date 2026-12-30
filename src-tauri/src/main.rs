@@ -2149,40 +2149,38 @@ async fn browse_directory(
                 use objc2_foundation::{MainThreadMarker, NSString, NSURL};
                 (|| {
                     let mtm = MainThreadMarker::new()?;
-                    unsafe {
-                        let panel = NSOpenPanel::openPanel(mtm);
-                        panel.setCanChooseDirectories(true);
-                        panel.setCanChooseFiles(false);
-                        panel.setAllowsMultipleSelection(false);
-                        panel.setResolvesAliases(true);
-                        panel.setCanCreateDirectories(true);
-                        let t = title.unwrap_or_else(|| if is_zh() { "选择文件夹".to_string() } else { "Select Folder".to_string() });
-                        panel.setTitle(Some(&NSString::from_str(&t)));
-                        panel.setMessage(Some(&NSString::from_str(&t)));
-                        panel.setPrompt(Some(&NSString::from_str(if is_zh() { "选择" } else { "Choose" })));
-                        if let Some(dp) = default_path {
-                            let ex = expand_tilde(&dp);
-                            if !ex.is_empty() {
-                                let p = std::path::Path::new(&ex);
-                                let dir = if p.is_dir() {
-                                    ex
-                                } else if let Some(parent) = p.parent() {
-                                    parent.to_string_lossy().to_string()
-                                } else {
-                                    ex
-                                };
-                                let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir), true);
-                                panel.setDirectoryURL(Some(&url));
-                            }
+                    let panel = NSOpenPanel::openPanel(mtm);
+                    panel.setCanChooseDirectories(true);
+                    panel.setCanChooseFiles(false);
+                    panel.setAllowsMultipleSelection(false);
+                    panel.setResolvesAliases(true);
+                    panel.setCanCreateDirectories(true);
+                    let t = title.unwrap_or_else(|| if is_zh() { "选择文件夹".to_string() } else { "Select Folder".to_string() });
+                    panel.setTitle(Some(&NSString::from_str(&t)));
+                    panel.setMessage(Some(&NSString::from_str(&t)));
+                    panel.setPrompt(Some(&NSString::from_str(if is_zh() { "选择" } else { "Choose" })));
+                    if let Some(dp) = default_path {
+                        let ex = expand_tilde(&dp);
+                        if !ex.is_empty() {
+                            let p = std::path::Path::new(&ex);
+                            let dir = if p.is_dir() {
+                                ex
+                            } else if let Some(parent) = p.parent() {
+                                parent.to_string_lossy().to_string()
+                            } else {
+                                ex
+                            };
+                            let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir), true);
+                            panel.setDirectoryURL(Some(&url));
                         }
-                        // 1 == NSModalResponseOK
-                        if panel.runModal() != 1 {
-                            return None;
-                        }
-                        let url = panel.URL()?;
-                        let path = url.path()?;
-                        Some(path.to_string())
                     }
+                    // 1 == NSModalResponseOK
+                    if panel.runModal() != 1 {
+                        return None;
+                    }
+                    let url = panel.URL()?;
+                    let path = url.path()?;
+                    Some(path.to_string())
                 })()
             }))
             .ok()

@@ -1,6 +1,6 @@
 [package]
 name = "gitnest"
-version = "0.3.0"
+version = "0.3.1"
 description = "An IntelliJ-style Git client for macOS, built with Tauri"
 authors = ["Leo"]
 edition = "2021"

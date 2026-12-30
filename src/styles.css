@@ -2154,6 +2154,9 @@ tr.diff-del > td.diff-num {
   border-top: 1px solid var(--border-soft);
   background: var(--bg-bar);
   flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .branch-list-item {
@@ -2563,7 +2566,6 @@ tr.diff-del > td.diff-num {
 .recent-panel {
   margin-top: 26px;
   text-align: left;
-  max-width: 680px;
   margin-left: auto;
   margin-right: auto;
 }
