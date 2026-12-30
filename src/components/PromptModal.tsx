@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 
+import { t, useLang } from "../i18n";
 interface PromptModalProps {
   title: string;
   label?: string;
@@ -16,11 +17,12 @@ export function PromptModal({
   label,
   initial = "",
   placeholder,
-  confirmLabel = "确定",
+  confirmLabel = t("确定"),
   allowEmpty = false,
   onSubmit,
   onCancel,
 }: PromptModalProps) {
+  useLang();
   const [value, setValue] = useState(initial);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -69,7 +71,7 @@ export function PromptModal({
           />
         </div>
         <footer className="modal-foot right">
-          <button onClick={onCancel}>取消</button>
+          <button onClick={onCancel}>{t("取消")}</button>
           <button className="primary" disabled={!allowEmpty && !value.trim()} onClick={submit}>
             {confirmLabel}
           </button>

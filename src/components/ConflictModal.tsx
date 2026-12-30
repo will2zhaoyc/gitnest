@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { Icon } from "./Icon";
 
+import { t, useLang } from "../i18n";
 type Choice = "ours" | "theirs" | "both" | null;
 
 interface CommonSeg {
@@ -101,11 +102,11 @@ export function buildResolved(segs: Seg[], endsWithNewline: boolean): string {
     if (s.type === "common") {
       out.push(...s.lines);
     } else if (s.choice === null) {
-      out.push(`<<<<<<< ${s.oursLabel || "当前"}（未解决）`);
+      out.push(t("<<<<<<<{v0}（未解决）", { v0: (s.oursLabel || t("当前")) }));
       out.push(...s.ours);
       out.push("=======");
       out.push(...s.theirs);
-      out.push(`>>>>>>> ${s.theirsLabel || "传入"}`);
+      out.push(`>>>>>>> ${s.theirsLabel || t("传入")}`);
     } else {
       out.push(...choiceLines(s));
     }
@@ -122,6 +123,7 @@ interface ConflictModalProps {
 }
 
 export function ConflictModal({ repoRoot, file, onClose, onResolved, showToast }: ConflictModalProps) {
+  useLang();
   const [loading, setLoading] = useState(true);
   const [segs, setSegs] = useState<Seg[]>([]);
   const [endsWithNewline, setEndsWithNewline] = useState(true);
@@ -196,10 +198,10 @@ export function ConflictModal({ repoRoot, file, onClose, onResolved, showToast }
     try {
       const res = await api.resolveConflict(repoRoot, file, finalText);
       if (!res.success) {
-        setError(res.output || "保存失败");
+        setError(res.output || t("保存失败"));
         return;
       }
-      showToast(`已解决冲突：${file}`, "ok");
+      showToast(t("已解决冲突：{v0}", { v0: (file) }), "ok");
       onResolved();
       onClose();
     } catch (e) {
@@ -224,109 +226,91 @@ export function ConflictModal({ repoRoot, file, onClose, onResolved, showToast }
       <div className="modal conflict-modal" role="dialog" aria-modal="true">
         <header className="modal-head">
           <div className="modal-title-wrap">
-            <h3>解决冲突</h3>
+            <h3>{t("解决冲突")}</h3>
             <div className="modal-sub">{file}</div>
           </div>
-          <button className="icon-btn" title="关闭 (Esc)" onClick={onClose}>
+          <button className="icon-btn" title={t("关闭 (Esc)")} onClick={onClose}>
             <Icon name="close" size={16} />
           </button>
         </header>
 
         {loading ? (
-          <div className="modal-body center">正在读取文件…</div>
+          <div className="modal-body center">{t("正在读取文件…")}</div>
         ) : error && conflicts.length === 0 && segs.length === 0 ? (
           <div className="modal-body center">
             <div className="error-box">{error}</div>
           </div>
         ) : conflicts.length === 0 ? (
           <div className="modal-body col center">
-            <p className="muted">未发现标准的冲突标记（可能已经解决，或为二进制冲突）。</p>
+            <p className="muted">{t("未发现标准的冲突标记（可能已经解决，或为二进制冲突）。")}</p>
             <div className="modal-actions">
-              <button onClick={onClose}>取消</button>
-              <button className="primary" disabled={saving} onClick={save}>
-                直接标记为已解决
-              </button>
+              <button onClick={onClose}>{t("取消")}</button>
+              <button className="primary" disabled={saving} onClick={save}>{t("直接标记为已解决")}</button>
             </div>
           </div>
         ) : (
           <>
             <div className="conflict-toolbar">
-              <span className="conflict-progress">
-                第 <b>{safeIdx + 1}</b> / {conflicts.length} 处 · 已解决 <b>{resolvedCount}</b> / {conflicts.length}
-              </span>
+              <span className="conflict-progress">{t("第 {cur} / {total} 处冲突（已解决 {ok}）", { cur: safeIdx + 1, total: conflicts.length, ok: resolvedCount })}</span>
               <div className="spacer" />
-              <button className="ghost" onClick={() => applyAll("ours")}>
-                全部采纳左侧
-              </button>
-              <button className="ghost" onClick={() => applyAll("theirs")}>
-                全部采纳右侧
-              </button>
+              <button className="ghost" onClick={() => applyAll("ours")}>{t("全部采纳左侧")}</button>
+              <button className="ghost" onClick={() => applyAll("theirs")}>{t("全部采纳右侧")}</button>
               <span className="toolbar-sep" />
-              <button className="ghost" disabled={safeIdx === 0} onClick={() => setIdx(safeIdx - 1)}>
-                上一处
-              </button>
+              <button className="ghost" disabled={safeIdx === 0} onClick={() => setIdx(safeIdx - 1)}>{t("上一处")}</button>
               <button
                 className="ghost"
                 disabled={safeIdx >= conflicts.length - 1}
                 onClick={() => setIdx(safeIdx + 1)}
-              >
-                下一处
-              </button>
+              >{t("下一处")}</button>
             </div>
 
             {current && (
               <div className="conflict-cols">
                 <div className={`conflict-col ${current.choice === "ours" ? "chosen" : ""}`}>
                   <div className="conflict-col-head">
-                    <span>左侧 · 当前分支</span>
+                    <span>{t("左侧 · 当前分支")}</span>
                     {current.oursLabel && <span className="chip">{current.oursLabel}</span>}
                   </div>
-                  <pre className="conflict-code">{current.ours.join("\n") || "（空）"}</pre>
-                  <button className="conflict-btn" onClick={() => applyChoice(safeIdx, "ours")}>
-                    « 采纳左侧
-                  </button>
+                  <pre className="conflict-code">{current.ours.join("\n") || t("（空）")}</pre>
+                  <button className="conflict-btn" onClick={() => applyChoice(safeIdx, "ours")}>{t("« 采纳左侧")}</button>
                 </div>
 
                 <div className="conflict-col result">
                   <div className="conflict-col-head">
-                    <span>合并结果</span>
+                    <span>{t("合并结果")}</span>
                     {current.choice === null ? (
-                      <span className="chip warn">未解决</span>
+                      <span className="chip warn">{t("未解决")}</span>
                     ) : current.choice === "ours" ? (
-                      <span className="chip ok">已采纳左侧</span>
+                      <span className="chip ok">{t("已采纳左侧")}</span>
                     ) : current.choice === "theirs" ? (
-                      <span className="chip ok">已采纳右侧</span>
+                      <span className="chip ok">{t("已采纳右侧")}</span>
                     ) : (
-                      <span className="chip ok">两侧都保留</span>
+                      <span className="chip ok">{t("两侧都保留")}</span>
                     )}
                   </div>
                   <pre className={`conflict-code ${current.choice === null ? "placeholder" : ""}`}>
-                    {current.choice === null ? "请在左侧或右侧选择要保留的内容" : resultPreview || "（空）"}
+                    {current.choice === null ? t("请在左侧或右侧选择要保留的内容") : resultPreview || t("（空）")}
                   </pre>
                   <div className="conflict-result-actions">
-                    <button onClick={() => applyChoice(safeIdx, "ours")}>保留左侧</button>
-                    <button onClick={() => applyChoice(safeIdx, "both")}>两侧都保留</button>
-                    <button onClick={() => applyChoice(safeIdx, "theirs")}>保留右侧</button>
+                    <button onClick={() => applyChoice(safeIdx, "ours")}>{t("保留左侧")}</button>
+                    <button onClick={() => applyChoice(safeIdx, "both")}>{t("两侧都保留")}</button>
+                    <button onClick={() => applyChoice(safeIdx, "theirs")}>{t("保留右侧")}</button>
                   </div>
                 </div>
 
                 <div className={`conflict-col ${current.choice === "theirs" ? "chosen" : ""}`}>
                   <div className="conflict-col-head">
-                    <span>右侧 · 传入分支</span>
+                    <span>{t("右侧 · 传入分支")}</span>
                     {current.theirsLabel && <span className="chip">{current.theirsLabel}</span>}
                   </div>
-                  <pre className="conflict-code">{current.theirs.join("\n") || "（空）"}</pre>
-                  <button className="conflict-btn" onClick={() => applyChoice(safeIdx, "theirs")}>
-                    采纳右侧 »
-                  </button>
+                  <pre className="conflict-code">{current.theirs.join("\n") || t("（空）")}</pre>
+                  <button className="conflict-btn" onClick={() => applyChoice(safeIdx, "theirs")}>{t("采纳右侧 »")}</button>
                 </div>
               </div>
             )}
 
             <details className="conflict-final" open={manual}>
-              <summary>
-                最终文件内容（可手动编辑）{manual ? " · 已手动修改" : ""}
-                {manual && (
+              <summary>{t("最终文件内容（可手动编辑）{v0}", { v0: (manual ? t(" · 已手动修改") : "") })}{manual && (
                   <button
                     className="ghost small"
                     onClick={(e) => {
@@ -334,9 +318,7 @@ export function ConflictModal({ repoRoot, file, onClose, onResolved, showToast }
                       setManual(false);
                       setFinalText(buildResolved(segs, endsWithNewline));
                     }}
-                  >
-                    重置为按块选择的结果
-                  </button>
+                  >{t("重置为按块选择的结果")}</button>
                 )}
               </summary>
               <textarea
@@ -357,12 +339,12 @@ export function ConflictModal({ repoRoot, file, onClose, onResolved, showToast }
         {conflicts.length > 0 && (
           <footer className="modal-foot">
             <span className="muted small">
-              {allResolved ? "全部冲突已处理，可保存并标记为已解决。" : "还有未处理的冲突块。"}
+              {allResolved ? t("全部冲突已处理，可保存并标记为已解决。") : t("还有未处理的冲突块。")}
             </span>
             <div className="spacer" />
-            <button onClick={onClose}>取消</button>
+            <button onClick={onClose}>{t("取消")}</button>
             <button className="primary" disabled={saving || (!allResolved && !manual)} onClick={save}>
-              {saving ? "保存中…" : "保存并标记为已解决"}
+              {saving ? t("保存中…") : t("保存并标记为已解决")}
             </button>
           </footer>
         )}

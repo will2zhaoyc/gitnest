@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { clamp } from "../util";
 
+import { t, useLang } from "../i18n";
 interface SplitterProps {
   size: number;
   onChange: (size: number) => void;
@@ -20,6 +21,7 @@ export function Splitter({
   orientation = "vertical",
   invert = false,
 }: SplitterProps) {
+  useLang();
   const [dragging, setDragging] = useState(false);
 
   return (
@@ -27,8 +29,24 @@ export function Splitter({
       className={`splitter ${orientation} ${dragging ? "dragging" : ""}`}
       role="separator"
       aria-orientation={orientation}
-      title={orientation === "vertical" ? "左右拖动调整宽度，双击恢复默认宽度" : "上下拖动调整高度，双击恢复默认高度"}
+      title={orientation === "vertical" ? t("左右拖动调整宽度，双击恢复默认宽度") : t("上下拖动调整高度，双击恢复默认高度")}
+      tabIndex={0}
       onDoubleClick={() => onChange(defaultSize)}
+      onKeyDown={(e) => {
+        if (orientation !== "vertical") return;
+        const step = e.shiftKey ? 40 : 16;
+        const m = typeof max === "function" ? max() : max;
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          onChange(Math.round(clamp(size - step, min, m)));
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          onChange(Math.round(clamp(size + step, min, m)));
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          onChange(defaultSize);
+        }
+      }}
       onPointerDown={(e) => {
         if (e.button !== 0) return;
         e.preventDefault();
@@ -47,8 +65,8 @@ export function Splitter({
           const m = typeof max === "function" ? max() : max;
           onChange(Math.round(clamp(raw, min, m)));
         };
-        let finished = false;
-        const onUp = () => {
+        let finished=false;
+        const onUp=() => {
           if (finished) return;
           finished = true;
           setDragging(false);

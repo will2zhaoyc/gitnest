@@ -443,3 +443,26 @@ fn chinese_error_mappings() {
     assert!(chinese_error_hint("error: failed to push some refs\nhint: non-fast-forward").contains("推送被拒绝"));
     assert_eq!(chinese_error_hint("fatal: not a git repository"), "此目录不是 Git 仓库");
 }
+
+
+#[test]
+fn binary_diff_detection_never_false_positives_on_code_strings() {
+    // 1. Source code containing literal "Binary files " inside hunk lines is TEXT
+    let code_diff = "diff --git a/src/main.rs b/src/main.rs\nindex 111..222 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,3 @@\n let x = 1;\n+let binary = text.contains(\"Binary files \") || text.contains(\"GIT binary patch\");\n+fn process_diff_text() {}\n";
+    let (out1, bin1) = super::process_diff_text(code_diff, true);
+    assert!(!bin1, "source code mentioning 'Binary files ' must not be flagged as binary");
+    assert_eq!(out1, code_diff);
+
+    // 2. Genuine binary file git metadata before @@ is flagged binary for single-file diff
+    let bin_diff = "diff --git a/logo.png b/logo.png\nindex 111..222 100644\nBinary files a/logo.png and b/logo.png differ\n";
+    let (out2, bin2) = super::process_diff_text(bin_diff, true);
+    assert!(bin2 && out2.is_empty());
+
+    // 3. Combined multi-file diff with one binary + one text keeps text diff and binary=false
+    let mixed = format!("{}{}", bin_diff, code_diff);
+    let (out3, bin3) = super::process_diff_text(&mixed, false);
+    assert!(!bin3, "one binary file must not poison combined text diff");
+    assert!(out3.contains("let x = 1;"));
+    assert!(out3.contains("diff --git a/src/main.rs"));
+    assert!(!out3.contains("logo.png"), "binary chunk omitted from combined patch");
+}

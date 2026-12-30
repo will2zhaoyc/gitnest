@@ -1,49 +1,39 @@
 import type { GraphRow } from "../api";
 
-export const LANE_W = 14;
-export const GRAPH_ROW_H = 44;
-const PAD = 6;
-const R = 4.2;
+export const LANE_W = 13;
+export const GRAPH_ROW_H = 30;
+const PAD = 5;
+const R = 3.6;
 
-export const LANE_COLORS = [
-  "#6aa8ff",
-  "#f2994a",
-  "#7bd88f",
-  "#e46e8a",
-  "#b18cff",
-  "#4dd0e1",
-  "#f2c94c",
-  "#ff8a65",
-  "#9fa8da",
-  "#80cbc4",
-];
-
-export function laneColor(lane: number): string {
-  return LANE_COLORS[((lane % LANE_COLORS.length) + LANE_COLORS.length) % LANE_COLORS.length];
+export function laneColorVar(lane: number): string {
+  const n = ((lane % 10) + 10) % 10;
+  return `var(--lane-${n})`;
 }
 
 interface GraphCellProps {
   row: GraphRow;
   maxLane: number;
   selected?: boolean;
+  height?: number;
+  isHead?: boolean;
 }
 
 export function graphCellWidth(maxLane: number): number {
-  return PAD * 2 + Math.max(1, maxLane) * LANE_W;
+  return Math.ceil(PAD + maxLane * LANE_W + LANE_W / 2 + 8);
 }
 
-export function GraphCell({ row, maxLane, selected }: GraphCellProps) {
+export function GraphCell({ row, maxLane, selected, height = GRAPH_ROW_H, isHead = false }: GraphCellProps) {
   const w = graphCellWidth(maxLane);
   const x = (lane: number) => PAD + lane * LANE_W + LANE_W / 2;
-  const midY = GRAPH_ROW_H / 2;
+  const midY = height / 2;
 
   const before = Array.from(new Set(row.before));
   const parents = row.parentLanes;
   const hasIncoming = before.includes(row.lane);
+  const ringStroke = selected ? "var(--text)" : "var(--bg-base)";
 
   return (
-    <svg className="graph-svg" width={w} height={GRAPH_ROW_H} viewBox={`0 0 ${w} ${GRAPH_ROW_H}`} aria-hidden="true">
-      {/* pass-through lanes */}
+    <svg className="graph-svg" width={w} height={height} viewBox={`0 0 ${w} ${height}`} aria-hidden="true">
       {before.map((lane) => {
         if (lane === row.lane) {
           return (
@@ -53,8 +43,8 @@ export function GraphCell({ row, maxLane, selected }: GraphCellProps) {
               y1={0}
               x2={x(lane)}
               y2={midY}
-              stroke={laneColor(lane)}
-              strokeWidth={2}
+              style={{ stroke: laneColorVar(lane) }}
+              strokeWidth={1.8}
               opacity={0.95}
             />
           );
@@ -65,14 +55,13 @@ export function GraphCell({ row, maxLane, selected }: GraphCellProps) {
             x1={x(lane)}
             y1={0}
             x2={x(lane)}
-            y2={GRAPH_ROW_H}
-            stroke={laneColor(lane)}
-            strokeWidth={2}
+            y2={height}
+            style={{ stroke: laneColorVar(lane) }}
+            strokeWidth={1.8}
             opacity={0.95}
           />
         );
       })}
-      {/* edges from this commit to its parents */}
       {parents.map((target, i) => {
         const x0 = x(row.lane);
         const x1 = x(target);
@@ -83,36 +72,42 @@ export function GraphCell({ row, maxLane, selected }: GraphCellProps) {
               x1={x0}
               y1={midY}
               x2={x0}
-              y2={GRAPH_ROW_H}
-              stroke={laneColor(target)}
-              strokeWidth={2}
+              y2={height}
+              style={{ stroke: laneColorVar(target) }}
+              strokeWidth={1.8}
             />
           );
         }
-        const c1y = midY + GRAPH_ROW_H * 0.28;
-        const c2y = GRAPH_ROW_H - GRAPH_ROW_H * 0.28;
+        const c1y = midY + height * 0.3;
+        const c2y = height - height * 0.3;
         return (
           <path
             key={`e-${i}`}
-            d={`M ${x0} ${midY} C ${x0} ${c1y}, ${x1} ${c2y}, ${x1} ${GRAPH_ROW_H}`}
+            d={`M ${x0} ${midY} C ${x0} ${c1y}, ${x1} ${c2y}, ${x1} ${height}`}
             fill="none"
-            stroke={laneColor(target)}
-            strokeWidth={2}
+            style={{ stroke: laneColorVar(target) }}
+            strokeWidth={1.8}
           />
         );
       })}
-      {/* node */}
+      {(isHead || !hasIncoming) && (
+        <circle
+          cx={x(row.lane)}
+          cy={midY}
+          r={isHead ? R + 3 : R + 2.2}
+          fill="none"
+          style={{ stroke: laneColorVar(row.lane) }}
+          opacity={isHead ? 0.85 : 0.35}
+          strokeWidth={1.2}
+        />
+      )}
       <circle
         cx={x(row.lane)}
         cy={midY}
         r={R}
-        fill={laneColor(row.lane)}
-        stroke={selected ? "#ffffff" : "#1e1f22"}
-        strokeWidth={selected ? 1.8 : 1.4}
+        style={{ fill: laneColorVar(row.lane), stroke: ringStroke }}
+        strokeWidth={1.3}
       />
-      {!hasIncoming && (
-        <circle cx={x(row.lane)} cy={midY} r={R + 2.5} fill="none" stroke={laneColor(row.lane)} opacity={0.35} />
-      )}
     </svg>
   );
 }

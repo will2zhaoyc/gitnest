@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { DiffResult, FilePatch } from "../api";
 import { buildHunkPatch, buildSideBySide, parseDiff, type DiffLine } from "../util";
 
+import { t, useLang } from "../i18n";
 export interface HunkActionInfo {
   label: string;
   danger?: boolean;
@@ -47,16 +48,17 @@ export function DiffView({
   hunkAction,
   onHunkAction,
 }: DiffViewProps) {
+  useLang();
   const parsed = useMemo(() => (diff && !diff.binary && !diff.raw ? parseDiff(diff.text) : null), [diff]);
 
   if (loading) {
-    return <div className="diff-empty">正在加载差异…</div>;
+    return <div className="diff-empty">{t("正在加载差异…")}</div>;
   }
   if (!diff) {
-    return <div className="diff-empty">{emptyText ?? "选择一项以查看差异"}</div>;
+    return <div className="diff-empty">{emptyText ?? t("选择一项以查看差异")}</div>;
   }
   if (diff.binary) {
-    return <div className="diff-empty">二进制文件，无法显示文本差异</div>;
+    return <div className="diff-empty">{t("二进制文件，无法显示文本差异")}</div>;
   }
   if (diff.raw) {
     return (
@@ -76,7 +78,7 @@ export function DiffView({
     );
   }
   if (!parsed || parsed.sections.length === 0 || parsed.sections.every((s) => s.hunks.length === 0)) {
-    return <div className="diff-empty">{emptyText ?? "当前文件没有文本差异（可能仅有权限或模式变更）"}</div>;
+    return <div className="diff-empty">{emptyText ?? t("当前文件没有文本差异（可能仅有权限或模式变更）")}</div>;
   }
 
   const multi = parsed.sections.length > 1;
@@ -85,7 +87,7 @@ export function DiffView({
     <div className="diff-scroll">
       {parsed.sections.map((sec, si) => {
         const newLine = sec.preamble.find((l) => l.startsWith("+++ "));
-        const fileLabel = newLine ? newLine.slice(4).replace(/^b\//, "") : `差异 ${si + 1}`;
+        const fileLabel = newLine ? newLine.slice(4).replace(/^b\//, "") : t("差异{v0}", { v0: (si + 1) });
         return (
           <div className="diff-section" key={si}>
             {multi && <div className="diff-section-title">{fileLabel}</div>}
@@ -105,7 +107,7 @@ export function DiffView({
                             type="checkbox"
                             className="checkbox hunk-checkbox"
                             checked={checked}
-                            title="勾选此差异块参与部分提交"
+                            title={t("勾选此差异块参与部分提交")}
                             onChange={() => onToggleHunk?.(key)}
                           />
                         ) : null
@@ -128,7 +130,7 @@ export function DiffView({
           </div>
         );
       })}
-      {parsed.truncated && <div className="diff-truncated">差异过大，仅显示前 5000 行；超大差异请按整个文件操作</div>}
+      {parsed.truncated && <div className="diff-truncated">{t("差异过大，仅显示前 5000 行；超大差异请按整个文件操作")}</div>}
     </div>
   );
 }

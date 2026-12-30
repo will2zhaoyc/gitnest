@@ -1,13 +1,14 @@
+import { t, translateBackendText } from "./i18n";
 import type { StatusEntry } from "./api";
 
 export function timeAgo(ts: number): string {
   const diff = Math.max(0, Date.now() / 1000 - ts);
-  if (diff < 60) return "刚刚";
-  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
-  if (diff < 86400 * 30) return `${Math.floor(diff / 86400)} 天前`;
-  if (diff < 86400 * 365) return `${Math.floor(diff / 86400 / 30)} 个月前`;
-  return `${Math.floor(diff / 86400 / 365)} 年前`;
+  if (diff < 60) return t("刚刚");
+  if (diff < 3600) return t("{n} 分钟前", { n: Math.floor(diff / 60) });
+  if (diff < 86400) return t("{n} 小时前", { n: Math.floor(diff / 3600) });
+  if (diff < 86400 * 30) return t("{n} 天前", { n: Math.floor(diff / 86400) });
+  if (diff < 86400 * 365) return t("{n} 个月前", { n: Math.floor(diff / 86400 / 30) });
+  return t("{n} 年前", { n: Math.floor(diff / 86400 / 365) });
 }
 
 export function fullTime(ts: number): string {
@@ -56,22 +57,22 @@ export function statusBadgeClass(code: string): string {
 export function statusCodeLabel(code: string): string {
   switch (code.toUpperCase()) {
     case "M":
-      return "已修改";
+      return t("已修改");
     case "A":
-      return "新增";
+      return t("新增");
     case "D":
-      return "已删除";
+      return t("已删除");
     case "R":
-      return "已重命名";
+      return t("已重命名");
     case "C":
-      return "已复制";
+      return t("已复制");
     case "?":
-      return "未跟踪";
+      return t("未跟踪");
     case "!":
     case "U":
-      return "存在冲突";
+      return t("存在冲突");
     default:
-      return "已修改";
+      return t("已修改");
   }
 }
 
@@ -86,13 +87,13 @@ export function isUnstagedEntry(e: StatusEntry): boolean {
 export function operationLabel(op: string | null): string {
   switch (op) {
     case "merge":
-      return "合并";
+      return t("合并");
     case "rebase":
-      return "变基";
+      return t("变基");
     case "cherry-pick":
-      return "拣选";
+      return t("拣选");
     case "revert":
-      return "还原";
+      return t("还原");
     default:
       return op ?? "";
   }
@@ -108,40 +109,59 @@ function hasChinese(s: string): boolean {
   return /[\u4e00-\u9fff]/.test(s);
 }
 
-export function cleanErrorText(e: unknown, label = "操作失败"): string {
-  const raw = errorMessage(e).trim();
-  if (!raw) return `${label}：请查看控制台了解详情`;
+export function cleanErrorText(e: unknown, label?: string): string {
+  const lbl = label ?? t("操作失败");
+  const raw = translateBackendText(errorMessage(e).trim());
+  if (!raw) return t("{v0}未完成：请打开底部控制台查看详情", { v0: lbl });
   if (hasChinese(raw)) {
-    // Strip common OS-level English suffixes appended to Chinese messages only if purely English tail
     return raw.replace(/\s*\(os error \d+\)/g, "");
   }
   const s = raw.toLowerCase();
-  if (s.includes("not a git repository")) return "此目录不是 Git 仓库";
-  if (s.includes("no such file") || s.includes("not found")) return `${label}：路径或文件不存在`;
-  if (s.includes("permission denied") || s.includes("operation not permitted")) return `${label}：没有访问权限`;
-  return friendlyFailure(label, raw, "");
+  if (s.includes("not a git repository")) return t("此目录不是 Git 仓库");
+  if (s.includes("no such file") || s.includes("cannot find") || s.includes("does not exist")) {
+    return t("{v0}：路径或文件不存在", { v0: lbl });
+  }
+  if (s.includes("permission denied") || s.includes("operation not permitted")) {
+    return t("{v0}：没有访问权限", { v0: lbl });
+  }
+  return friendlyFailure(lbl, raw, "");
 }
 
 export function friendlyFailure(label: string, output: string, friendly: string): string {
-  if (friendly && friendly.trim() && hasChinese(friendly)) return friendly.trim();
+  const f = friendly ? translateBackendText(friendly.trim()) : "";
   const s = `${output}\n${friendly}`.toLowerCase();
-  if (s.includes("non-fast-forward") || s.includes("non-fastforward") || s.includes("fetch first") || s.includes("rejected"))
-    return `${label}被拒绝：远程分支有你本地没有的新提交，请先「拉取」合并远程更新后再推送`;
-  if (s.includes("no remote repository") || s.includes("no configured push destination") || s.includes("does not appear to be a git repository") || s.includes("could not read from remote"))
-    return `${label}失败：远程地址不可达或尚未配置远程仓库，请在控制台查看详情`;
-  if (s.includes("authentication failed") || s.includes("could not read username") || s.includes("permission denied"))
-    return `${label}失败：远程认证未通过，请检查密钥或账号权限`;
-  if (s.includes("conflict") || s.includes("automatic merge failed") || s.includes("merge conflict"))
-    return `${label}产生了合并冲突，请在提交页解决冲突后继续`;
-  if (s.includes("nothing to commit") || s.includes("no changes added to commit"))
-    return `没有可提交的内容`;
-  if (s.includes("already exists"))
-    return `${label}失败：目标名称已存在`;
-  if (s.includes("uncommitted changes") || s.includes("would be overwritten"))
-    return `${label}失败：本地有未提交的修改会被覆盖，请先提交或储藏这些更改`;
-  if (s.includes("upstream branch") || s.includes("no tracking information"))
-    return `${label}失败：当前分支尚未关联上游分支`;
-  return `${label}未成功，具体输出请打开底部「控制台」查看`;
+  // If backend friendly message was translated to English, trust it as a precise reason.
+  if (f && !hasChinese(f) && !hasChinese(friendly)) {
+    // Pure English backend/OS message: still apply git-specific patterns below for raw stderr if friendlier.
+    if (!f.toLowerCase().startsWith("git ")) return f;
+  }
+  if (s.includes("non-fast-forward") || s.includes("non-fastforward") || s.includes("fetch first") || s.includes("rejected")) {
+    if (f && !hasChinese(f)) return f;
+    return t("{v0}被拒绝：远程分支有你本地没有的新提交，请先拉取合并远程更新后再推送", { v0: label });
+  }
+  if (s.includes("no remote repository") || s.includes("no configured push destination") || s.includes("does not appear to be a git repository") || s.includes("could not read from remote")) {
+    return t("{v0}失败：远程地址不可达或尚未配置远程仓库，请在控制台查看详情", { v0: label });
+  }
+  if (s.includes("authentication failed") || s.includes("could not read username") || s.includes("permission denied")) {
+    return t("{v0}失败：远程认证未通过，请检查密钥或账号权限", { v0: label });
+  }
+  if (s.includes("conflict") || s.includes("automatic merge failed") || s.includes("merge conflict")) {
+    return t("{v0}产生了合并冲突，请在提交页解决冲突后继续", { v0: label });
+  }
+  if (s.includes("nothing to commit") || s.includes("no changes added to commit")) {
+    return t("没有可提交的内容");
+  }
+  if (s.includes("already exists")) {
+    return t("{v0}失败：目标名称已存在", { v0: label });
+  }
+  if (s.includes("uncommitted changes") || s.includes("would be overwritten")) {
+    return t("{v0}失败：本地有未提交的修改会被覆盖，请先提交或储藏这些更改", { v0: label });
+  }
+  if (s.includes("upstream branch") || s.includes("no tracking information")) {
+    return t("{v0}失败：当前分支尚未关联上游分支", { v0: label });
+  }
+  if (f) return f;
+  return t("{v0}未成功，具体输出请打开底部控制台查看", { v0: label });
 }
 
 // ---------------------------------------------------------------------------
@@ -332,7 +352,7 @@ export function groupByDirectory(entries: StatusEntry[]): DirGroup[] {
     })
     .map(([dir, files]) => ({
       dir,
-      label: dir === "" ? "根目录" : `${dir.split("/").pop()}/`,
+      label: dir === "" ? t("根目录") : `${dir.split("/").pop()}/`,
       files: files.slice().sort((a, b) => a.path.localeCompare(b.path)),
     }));
 }

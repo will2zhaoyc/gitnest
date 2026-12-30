@@ -17,6 +17,10 @@ import { OpenRepoModal } from "./components/OpenRepoModal";
 import { Splitter, useStoredSize } from "./components/Splitter";
 import { ToastContext, type ToastKind } from "./toast";
 import { cleanErrorText, operationLabel } from "./util";
+import { applyLangLocal, getLang, t, useLang } from "./i18n";
+import { initThemeSync, setTheme, useTheme } from "./theme";
+import { SettingsModal } from "./components/SettingsModal";
+import { Popover } from "./components/Popover";
 
 interface RecentItem {
   root: string;
@@ -97,6 +101,8 @@ function consoleTime(sec: number): string {
 }
 
 export default function App() {
+  useLang();
+  useTheme();
   const windowLabel = useMemo(() => getCurrentWindow().label, []);
   const initialSession = useMemo(() => readInitialSessionTabs(), []);
 
@@ -130,8 +136,8 @@ export default function App() {
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
   const [branchDropdownOpen, setBranchDropdownOpen] = useState(false);
-  const [branchDropdownData, setBranchDropdownData] = useState<BranchList | null>(null);
-  const [branchDropdownSearch, setBranchDropdownSearch] = useState("");
+  const branchBtnRef = useRef<HTMLButtonElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const dragTabRoot = useRef<string | null>(null);
   const initRan = useRef(false);
@@ -194,7 +200,7 @@ export default function App() {
           sendRepoCommand({ root: info.root, action: "refresh" });
         }
       } catch (e) {
-        showToast(cleanErrorText(e, "无法打开仓库"), "error");
+        showToast(cleanErrorText(e, t("无法打开仓库")), "error");
       }
     },
     [showToast]
@@ -205,7 +211,7 @@ export default function App() {
       try {
         await api.openWindow(path ? [path] : []);
       } catch (e) {
-        showToast(`新建窗口失败：${e instanceof Error ? e.message : String(e)}`, "error");
+        showToast(t("新建窗口失败：{v0}", { v0: (e instanceof Error ? e.message : String(e)) }), "error");
       }
     },
     [showToast]
@@ -279,6 +285,26 @@ export default function App() {
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // Prune deleted directories from the Recent Repositories list on startup
+  useEffect(() => {
+    let cancelled = false;
+    const cur = loadRecent();
+    if (cur.length === 0) return;
+    api
+      .filterExistingDirs(cur.map((r) => r.root))
+      .then((valid) => {
+        if (cancelled) return;
+        const set = new Set(valid);
+        if (cur.some((r) => !set.has(r.root))) {
+          const next = cur.filter((r) => set.has(r.root));
+          try { localStorage.setItem(RECENT_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+          setRecent(next);
+        }
+      })
+      .catch(() => { /* ignore */ });
+    return () => { cancelled = true; };
   }, []);
 
   // Update native window title (visible in macOS Window menu / Mission Control)
@@ -394,6 +420,21 @@ export default function App() {
         case "gn.pushForce":
           if (active) sendRepoCommand({ root: active, action: "pushForce" });
           break;
+        case "gn.settings":
+          setSettingsOpen(true);
+          break;
+        case "gn.theme.auto":
+          setTheme("auto");
+          break;
+        case "gn.theme.dark":
+          setTheme("dark");
+          break;
+        case "gn.theme.light":
+          setTheme("light");
+          break;
+        case "gn.theme.midnight":
+          setTheme("midnight");
+          break;
         default:
           break;
       }
@@ -410,6 +451,19 @@ export default function App() {
     });
     return () => {
       un.then((f) => f()).catch(() => {});
+    };
+  }, []);
+
+  // Apply saved language to native menu on startup and subscribe to cross-window sync
+  useEffect(() => {
+    const cleanupTheme = initThemeSync();
+    void api.setAppLanguage(getLang()).catch(() => {});
+    const un = listen<string>("app-language-changed", (e) => {
+      applyLangLocal(e.payload === "zh" ? "zh" : "en");
+    });
+    return () => {
+      cleanupTheme();
+      void un.then((f) => f()).catch(() => {});
     };
   }, []);
 
@@ -492,25 +546,15 @@ export default function App() {
     }
   }, [filteredConsole.length, consoleOpen, consoleH]);
 
-  const openBranchDropdown = () => {
-    if (!activeRoot) return;
-    setBranchDropdownOpen((v) => !v);
-    setBranchDropdownSearch("");
-    if (!branchDropdownOpen) {
-      setBranchDropdownData(null);
-      api.getBranches(activeRoot).then(setBranchDropdownData).catch(() => setBranchDropdownData(null));
-    }
-  };
-
   const openPullMenu = (e: React.MouseEvent) => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     setMenu({
       x: rect.left,
       y: rect.bottom + 4,
       items: [
-        { label: "拉取（默认合并）", shortcut: "⌘T", action: () => handleMenuAction("gn.pull") },
-        { label: "拉取并变基（--rebase）", action: () => handleMenuAction("gn.pullRebase") },
-        { label: "拉取（仅快进，不产生合并提交）", action: () => handleMenuAction("gn.pullFfOnly") },
+        { label: t("拉取（默认合并）"), shortcut: "⌘T", action: () => handleMenuAction("gn.pull") },
+        { label: t("拉取并变基（--rebase）"), action: () => handleMenuAction("gn.pullRebase") },
+        { label: t("拉取（仅快进，不产生合并提交）"), action: () => handleMenuAction("gn.pullFfOnly") },
       ],
     });
   };
@@ -521,13 +565,13 @@ export default function App() {
       x: rect.left,
       y: rect.bottom + 4,
       items: [
-        { label: "推送当前分支", shortcut: "⇧⌘K", action: () => handleMenuAction("gn.push") },
+        { label: t("推送当前分支"), shortcut: "⇧⌘K", action: () => handleMenuAction("gn.push") },
         {
-          label: "首次推送并设置上游分支",
+          label: t("首次推送并设置上游分支"),
           action: () => activeRoot && sendRepoCommand({ root: activeRoot, action: "pushUpstream" }),
         },
         { separator: true },
-        { label: "安全强制推送（--force-with-lease）…", danger: true, action: () => handleMenuAction("gn.pushForce") },
+        { label: t("安全强制推送（--force-with-lease）…"), danger: true, action: () => handleMenuAction("gn.pushForce") },
       ],
     });
   };
@@ -535,38 +579,38 @@ export default function App() {
   const openWindowMoreMenu = (e: React.MouseEvent) => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const items: MenuItem[] = [
-      { label: "打开仓库到当前窗口…", shortcut: "⌘O", action: () => void pickRepoFolder("current") },
-      { label: "在新窗口打开仓库…", shortcut: "⇧⌘O", action: () => void pickRepoFolder("new") },
-      { label: "新建空窗口", shortcut: "⌘N", action: () => void openInNewWindow("") },
+      { label: t("打开仓库到当前窗口…"), shortcut: "⌘O", action: () => void pickRepoFolder("current") },
+      { label: t("在新窗口打开仓库…"), shortcut: "⇧⌘O", action: () => void pickRepoFolder("new") },
+      { label: t("新建空窗口"), shortcut: "⌘N", action: () => void openInNewWindow("") },
     ];
     if (activeRoot) {
       items.push(
         { separator: true },
         {
-          label: "新建工作树…",
+          label: t("新建工作树…"),
           action: () => sendRepoCommand({ root: activeRoot, action: "newWorktree" }),
         },
         {
-          label: "新建分支…",
+          label: t("新建分支…"),
           action: () => sendRepoCommand({ root: activeRoot, action: "newBranch" }),
         },
         {
-          label: "储藏当前更改…",
+          label: t("储藏当前更改…"),
           action: () => {
             sendRepoCommand({ root: activeRoot, action: "view", value: "stashes" });
           },
         },
         { separator: true },
-        { label: "在访达中显示当前仓库", action: () => void api.revealInFinder(activeRoot, null) },
+        { label: t("在访达中显示当前仓库"), action: () => void api.revealInFinder(activeRoot, null) },
         {
-          label: "复制当前仓库路径",
+          label: t("复制当前仓库路径"),
           action: () => {
             void navigator.clipboard.writeText(activeRoot);
-            showToast("已复制仓库路径", "info");
+            showToast(t("已复制仓库路径"), "info");
           },
         },
         {
-          label: "关闭当前标签页",
+          label: t("关闭当前标签页"),
           shortcut: "⌘W",
           action: () => closeTab(activeRoot),
         }
@@ -574,7 +618,8 @@ export default function App() {
     }
     items.push(
       { separator: true },
-      { label: "键盘快捷键", shortcut: "⌘/", action: () => setShortcutsOpen(true) }
+      { label: t("键盘快捷键"), shortcut: "⌘/", action: () => setShortcutsOpen(true) },
+      { label: t("设置（语言与主题）…"), shortcut: "⌘,", action: () => setSettingsOpen(true) }
     );
     setMenu({ x: Math.max(8, rect.right - 250), y: rect.bottom + 4, items });
   };
@@ -587,9 +632,9 @@ export default function App() {
       x: ev.clientX,
       y: ev.clientY,
       items: [
-        { label: "关闭标签页", shortcut: "⌘W", action: () => closeTab(root) },
+        { label: t("关闭标签页"), shortcut: "⌘W", action: () => closeTab(root) },
         {
-          label: "关闭其他标签页",
+          label: t("关闭其他标签页"),
           disabled: tabs.length <= 1,
           action: () => {
             setTabs([root]);
@@ -597,30 +642,30 @@ export default function App() {
           },
         },
         {
-          label: "全部关闭标签页",
+          label: t("全部关闭标签页"),
           action: () => {
             setTabs([]);
             setActiveRoot(null);
           },
         },
         { separator: true },
-        { label: "在新窗口打开此仓库（保留当前标签）", action: () => void openInNewWindow(root) },
+        { label: t("在新窗口打开此仓库（保留当前标签）"), action: () => void openInNewWindow(root) },
         {
-          label: "移动到新窗口",
+          label: t("移动到新窗口"),
           action: () => {
             void openInNewWindow(root);
             closeTab(root);
           },
         },
         { separator: true },
-        { label: `在日志中查看 ${name}`, action: () => { setActiveRoot(root); sendRepoCommand({ root, action: "view", value: "log" }); } },
+        { label: t("在日志中查看{v0}", { v0: (name) }), action: () => { setActiveRoot(root); sendRepoCommand({ root, action: "view", value: "log" }); } },
         { separator: true },
-        { label: "在访达中显示", action: () => void api.revealInFinder(root, null) },
+        { label: t("在访达中显示"), action: () => void api.revealInFinder(root, null) },
         {
-          label: "复制仓库路径",
+          label: t("复制仓库路径"),
           action: () => {
             void navigator.clipboard.writeText(root);
-            showToast("已复制仓库路径", "info");
+            showToast(t("已复制仓库路径"), "info");
           },
         },
       ],
@@ -631,35 +676,28 @@ export default function App() {
   const activeView = (activeSummary?.view as ViewKey | undefined) ?? "log";
   const syncDisabled = !activeRoot;
   const currentBranchText = activeSummary?.detached
-    ? "游离状态"
-    : activeSummary?.branch ?? (activeRoot ? "加载中…" : "");
+    ? t("游离状态")
+    : activeSummary?.branch ?? (activeRoot ? t("加载中…") : "");
 
   const navItems: { key: ViewKey; label: string; icon: IconName; badge?: number; badgeKind?: string }[] = [
-    { key: "commit", label: "提交", icon: "commit", badge: activeSummary?.changes || undefined, badgeKind: "blue" },
-    { key: "log", label: "日志", icon: "log" },
-    { key: "branches", label: "分支", icon: "branch" },
+    { key: "commit", label: t("提交"), icon: "commit", badge: activeSummary?.changes || undefined, badgeKind: "blue" },
+    { key: "log", label: t("日志"), icon: "log" },
+    { key: "branches", label: t("分支"), icon: "branch" },
     {
       key: "worktrees",
-      label: "工作树",
+      label: t("工作树"),
       icon: "worktree",
       badge: activeSummary?.worktreeCount && activeSummary.worktreeCount > 1 ? activeSummary.worktreeCount : undefined,
       badgeKind: "green",
     },
     {
       key: "stashes",
-      label: "储藏",
+      label: t("储藏"),
       icon: "stash",
       badge: activeSummary?.stashCount || undefined,
       badgeKind: "gray",
     },
   ];
-
-  const filteredDropdownBranches = useMemo(() => {
-    const q = branchDropdownSearch.trim().toLowerCase();
-    return (branchDropdownData?.locals ?? []).filter(
-      (b) => !q || b.name.toLowerCase().includes(q)
-    );
-  }, [branchDropdownData, branchDropdownSearch]);
 
   return (
     <ToastContext.Provider value={showToast}>
@@ -679,7 +717,7 @@ export default function App() {
                   aria-selected={isActive}
                   draggable
                   className={`repo-tab ${isActive ? "active" : ""} ${dragOverIdx === i ? "drag-over" : ""}`}
-                  title={`${label}\n${root}${s?.branch ? `\n分支：${s.branch}` : ""}`}
+                  title={`${label}\n${root}${s?.branch ? t("分支：{v0}", { v0: (s.branch) }) : ""}`}
                   onClick={() => setActiveRoot(root)}
                   onAuxClick={(ev) => {
                     if (ev.button === 1) closeTab(root);
@@ -722,13 +760,13 @@ export default function App() {
                 >
                   <span
                     className={`tab-status-dot ${s?.operation ? "op" : (s?.changes ?? 0) > 0 ? "dirty" : "clean"}`}
-                    title={s?.operation ? `正在${operationLabel(s.operation)}` : (s?.changes ?? 0) > 0 ? `${s?.changes} 个未提交更改` : "工作区干净"}
+                    title={s?.operation ? t("正在{v0}", { v0: (operationLabel(s.operation)) }) : (s?.changes ?? 0) > 0 ? t("{v0}个未提交更改", { v0: (s?.changes) }) : t("工作区干净")}
                   />
                   <span className="repo-tab-title">{label}</span>
                   {s && s.changes > 0 && <span className="repo-tab-count">{s.changes}</span>}
                   <button
                     className="repo-tab-close"
-                    title="关闭标签页 (⌘W)"
+                    title={t("关闭标签页 (⌘W)")}
                     onClick={(ev) => {
                       ev.stopPropagation();
                       closeTab(root);
@@ -742,20 +780,27 @@ export default function App() {
           </div>
           <button
             className="icon-btn tab-add-btn"
-            title="打开仓库到当前窗口 (⌘O)"
+            title={t("打开仓库到当前窗口 (⌘O)")}
             onClick={() => void pickRepoFolder("current")}
           >
             <Icon name="plus" size={15} />
           </button>
           <div className="tab-strip-right" data-tauri-drag-region>
             <button
+              className="icon-btn tab-strip-settings"
+              title={t("设置（语言与主题，⌘,）")}
+              onClick={() => setSettingsOpen(true)}
+            >
+              <Icon name="settings" size={14} />
+            </button>
+            <button
               className="icon-btn"
-              title="在新窗口打开仓库 (⇧⌘O)"
+              title={t("在新窗口打开仓库 (⇧⌘O)")}
               onClick={() => void pickRepoFolder("new")}
             >
               <Icon name="window" size={15} />
             </button>
-            <button className="icon-btn" title="更多操作" onClick={openWindowMoreMenu}>
+            <button className="icon-btn" title={t("更多操作")} onClick={openWindowMoreMenu}>
               <Icon name="more" size={15} />
             </button>
           </div>
@@ -765,7 +810,7 @@ export default function App() {
           <>
             {/* Single unified toolbar: view navigation on the left, branch & sync on the right */}
             <div className="main-toolbar">
-              <nav className="view-nav" aria-label="仓库视图">
+              <nav className="view-nav" aria-label={t("仓库视图")}>
                 {navItems.map((n) => (
                   <button
                     key={n.key}
@@ -786,123 +831,59 @@ export default function App() {
               <div className="toolbar-actions">
                 <div className="branch-pill-wrap">
                   <button
+                    ref={branchBtnRef}
                     className={`branch-pill ${branchDropdownOpen ? "active" : ""}`}
-                    onClick={openBranchDropdown}
-                    title="当前分支（点击快速切换本地分支）"
+                    onClick={() => setBranchDropdownOpen((v) => !v)}
+                    title={t("当前分支（点击切换分支）")}
                   >
-                    <Icon name="branch" size={14} />
+                    <Icon name={activeSummary?.detached ? "commit" : "branch"} size={14} />
                     <span className="branch-pill-text">{currentBranchText}</span>
                     {(activeSummary?.ahead || activeSummary?.behind) ? (
-                      <span className="ahead-behind-pill" title={`领先上游 ${activeSummary.ahead} 个提交，落后 ${activeSummary.behind} 个提交`}>
+                      <span className="ahead-behind-pill" title={t("领先上游{v0}个提交，落后{v1}个提交", { v0: (activeSummary.ahead), v1: (activeSummary.behind) })}>
                         {activeSummary.ahead ? `↑${activeSummary.ahead}` : ""}
                         {activeSummary.behind ? `↓${activeSummary.behind}` : ""}
                       </span>
                     ) : null}
                     <Icon name="chevron-down" size={12} />
                   </button>
-                  {branchDropdownOpen && (
-                    <>
-                      <div className="click-catcher" onClick={() => setBranchDropdownOpen(false)} />
-                      <div className="branch-dropdown">
-                        <div className="dropdown-search">
-                          <Icon name="search" size={13} className="search-icon" />
-                          <input
-                            autoFocus
-                            placeholder="搜索本地分支…"
-                            value={branchDropdownSearch}
-                            onChange={(e) => setBranchDropdownSearch(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === "Escape") setBranchDropdownOpen(false);
-                              if (e.key === "Enter") {
-                                const first = filteredDropdownBranches[0];
-                                if (first) {
-                                  setBranchDropdownOpen(false);
-                                  if (first.worktreePath) openInCurrentWindow(first.worktreePath);
-                                  else sendRepoCommand({ root: activeRoot, action: "checkout", value: first.name });
-                                }
-                              }
-                            }}
-                          />
-                        </div>
-                        <div className="dropdown-list">
-                          {filteredDropdownBranches.length === 0 ? (
-                            <div className="list-empty">{branchDropdownData ? "无匹配分支" : "正在读取分支…"}</div>
-                          ) : (
-                            filteredDropdownBranches.map((b) => (
-                              <div
-                                key={b.fullRef}
-                                className={`dropdown-item ${b.current ? "current" : ""}`}
-                                onClick={() => {
-                                  setBranchDropdownOpen(false);
-                                  if (b.worktreePath) {
-                                    void openInCurrentWindow(b.worktreePath);
-                                  } else if (!b.current) {
-                                    sendRepoCommand({ root: activeRoot, action: "checkout", value: b.name });
-                                  }
-                                }}
-                              >
-                                <span className="dropdown-check">{b.current ? <Icon name="check" size={13} /> : null}</span>
-                                <span className="dropdown-item-name">{b.name}</span>
-                                {b.worktreePath && (
-                                  <span className="wt-tag" title={`已在工作树 ${b.worktreePath} 检出，点击打开该工作树`}>
-                                    工作树
-                                  </span>
-                                )}
-                              </div>
-                            ))
-                          )}
-                        </div>
-                        <div className="dropdown-foot">
-                          <button
-                            className="link-btn"
-                            onClick={() => {
-                              setBranchDropdownOpen(false);
-                              sendRepoCommand({ root: activeRoot, action: "newBranch" });
-                            }}
-                          >
-                            + 新建分支…
-                          </button>
-                          <button
-                            className="link-btn"
-                            onClick={() => {
-                              setBranchDropdownOpen(false);
-                              sendRepoCommand({ root: activeRoot, action: "view", value: "branches" });
-                            }}
-                          >
-                            管理全部分支与标签
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  )}
+                  <BranchSwitcherPopover
+                    open={branchDropdownOpen}
+                    anchorRef={branchBtnRef}
+                    onClose={() => setBranchDropdownOpen(false)}
+                    root={activeRoot}
+                    onOpenWorktree={(p) => void openInCurrentWindow(p)}
+                    onCommand={(action, value) => {
+                      if (activeRoot) sendRepoCommand({ root: activeRoot, action, value });
+                    }}
+                  />
                 </div>
 
                 <div className="sync-btn-group">
-                  <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.fetch")} title="获取全部远程更新（⌥⌘F）">
+                  <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.fetch")} title={t("获取全部远程更新（⌥⌘F）")}>
                     <Icon name="fetch" size={14} />
-                    <span>获取</span>
+                    <span>{t("获取")}</span>
                   </button>
                   <div className="split-btn-group">
-                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.pull")} title="拉取当前分支 (⌘T)">
+                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.pull")} title={t("拉取当前分支 (⌘T)")}>
                       <Icon name="pull" size={14} />
-                      <span>拉取</span>
+                      <span>{t("拉取")}</span>
                     </button>
-                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPullMenu} title="更多拉取方式">
+                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPullMenu} title={t("更多拉取方式")}>
                       <Icon name="chevron-down" size={12} />
                     </button>
                   </div>
                   <div className="split-btn-group">
-                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.push")} title="推送当前分支 (⇧⌘K)">
+                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.push")} title={t("推送当前分支 (⇧⌘K)")}>
                       <Icon name="push" size={14} />
-                      <span>推送</span>
+                      <span>{t("推送")}</span>
                     </button>
-                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPushMenu} title="更多推送方式">
+                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPushMenu} title={t("更多推送方式")}>
                       <Icon name="chevron-down" size={12} />
                     </button>
                   </div>
                 </div>
 
-                <button className="icon-btn toolbar-refresh" title="刷新当前仓库 (⌘R)" onClick={() => handleMenuAction("gn.refresh")}>
+                <button className="icon-btn toolbar-refresh" title={t("刷新当前仓库 (⌘R)")} onClick={() => handleMenuAction("gn.refresh")}>
                   <Icon name="refresh" size={14} />
                 </button>
               </div>
@@ -933,48 +914,42 @@ export default function App() {
                 <Icon name="worktree" size={32} />
               </div>
               <h1 className="welcome-title">GitNest</h1>
-              <p className="welcome-subtitle">熟悉的提交列表与变更勾选体验，融合直观的暂存区与多分支并行能力</p>
+              <p className="welcome-subtitle">{t("熟悉的提交列表与变更勾选体验，融合直观的暂存区与多分支并行能力")}</p>
 
               <div className="welcome-actions">
-                <button className="primary large-btn" onClick={() => void pickRepoFolder("current")}>
-                  打开本地仓库…（⌘O）
-                </button>
-                <button className="large-btn" onClick={() => void pickRepoFolder("new")}>
-                  在新窗口打开…（⇧⌘O）
-                </button>
+                <button className="primary large-btn" onClick={() => void pickRepoFolder("current")}>{t("打开本地仓库…（⌘O）")}</button>
+                <button className="large-btn" onClick={() => void pickRepoFolder("new")}>{t("在新窗口打开…（⇧⌘O）")}</button>
               </div>
 
               <div className="feature-cards">
                 <div className="feature-card">
                   <Icon name="commit" size={20} className="accent-icon" />
-                  <h4>精细提交与差异</h4>
-                  <p>支持按文件勾选或按差异块部分提交；变更列表与暂存区两种模式随心切换。</p>
+                  <h4>{t("精细提交与差异")}</h4>
+                  <p>{t("支持按文件勾选或按差异块部分提交；变更列表与暂存区两种模式随心切换。")}</p>
                 </div>
                 <div className="feature-card">
                   <Icon name="worktree" size={20} className="accent-icon" />
-                  <h4>多工作树并行</h4>
-                  <p>同一仓库的不同分支同时检出到多个目录，互不干扰，一键切换或开新窗口。</p>
+                  <h4>{t("多工作树并行")}</h4>
+                  <p>{t("同一仓库的不同分支同时检出到多个目录，互不干扰，一键切换或开新窗口。")}</p>
                 </div>
                 <div className="feature-card">
                   <Icon name="window" size={20} className="accent-icon" />
-                  <h4>多仓库多窗口</h4>
-                  <p>单窗口内用标签页管理多个仓库，标签支持拖拽排序，右键可移动到新窗口。</p>
+                  <h4>{t("多仓库多窗口")}</h4>
+                  <p>{t("单窗口内用标签页管理多个仓库，标签支持拖拽排序，右键可移动到新窗口。")}</p>
                 </div>
               </div>
 
               {recent.length > 0 && (
                 <div className="recent-panel">
                   <div className="recent-head">
-                    <span>最近打开的仓库</span>
+                    <span>{t("最近打开的仓库")}</span>
                     <button
                       className="link-btn"
                       onClick={() => {
                         localStorage.removeItem(RECENT_KEY);
                         setRecent([]);
                       }}
-                    >
-                      清空列表
-                    </button>
+                    >{t("清空列表")}</button>
                   </div>
                   <div className="recent-list">
                     {recent.map((r) => (
@@ -988,10 +963,10 @@ export default function App() {
                             x: e.clientX,
                             y: e.clientY,
                             items: [
-                              { label: "在当前窗口打开", action: () => void openInCurrentWindow(r.root) },
-                              { label: "在新窗口打开", action: () => void openInNewWindow(r.root) },
+                              { label: t("在当前窗口打开"), action: () => void openInCurrentWindow(r.root) },
+                              { label: t("在新窗口打开"), action: () => void openInNewWindow(r.root) },
                               { separator: true },
-                              { label: "从最近列表中移除", action: () => setRecent(removeRecent(recent, r.root)) },
+                              { label: t("从最近列表中移除"), action: () => setRecent(removeRecent(recent, r.root)) },
                             ],
                           });
                         }}
@@ -1005,7 +980,7 @@ export default function App() {
                         </div>
                         <button
                           className="small-btn recent-new-win"
-                          title="在新窗口打开"
+                          title={t("在新窗口打开")}
                           onClick={(e) => {
                             e.stopPropagation();
                             void openInNewWindow(r.root);
@@ -1036,8 +1011,8 @@ export default function App() {
             />
             <div className="console-head">
               <Icon name="terminal" size={14} className="accent-icon" />
-              <span className="console-title">Git 命令控制台</span>
-              <span className="count-muted">{filteredConsole.length} 条</span>
+              <span className="console-title">{t("Git 命令控制台")}</span>
+              <span className="count-muted">{t("{v0}条", { v0: (filteredConsole.length) })}</span>
               <div className="toolbar-sep" />
               <label className="check-label">
                 <input
@@ -1046,11 +1021,11 @@ export default function App() {
                   checked={consoleOnlyRepo}
                   onChange={(e) => setConsoleOnlyRepo(e.target.checked)}
                 />
-                <span>仅当前仓库</span>
+                <span>{t("仅当前仓库")}</span>
               </label>
               <input
                 className="text-input console-filter-input"
-                placeholder="搜索命令或输出…"
+                placeholder={t("搜索命令或输出…")}
                 value={consoleSearch}
                 onChange={(e) => setConsoleSearch(e.target.value)}
               />
@@ -1061,10 +1036,8 @@ export default function App() {
                   setExpandedCmds(new Set());
                   api.clearConsole().then(() => setConsoleEntries([])).catch(() => {});
                 }}
-              >
-                清空
-              </button>
-              <button className="icon-btn" title="关闭控制台 (⌘J)" onClick={() => setConsoleOpen(false)}>
+              >{t("清空")}</button>
+              <button className="icon-btn" title={t("关闭控制台 (⌘J)")} onClick={() => setConsoleOpen(false)}>
                 <Icon name="close" size={14} />
               </button>
             </div>
@@ -1078,7 +1051,7 @@ export default function App() {
             >
               {filteredConsole.length === 0 ? (
                 <div className="empty-state small">
-                  {consoleEntries.length === 0 ? "尚未执行任何 Git 命令" : "没有符合当前过滤条件的命令记录"}
+                  {consoleEntries.length === 0 ? t("尚未执行任何 Git 命令") : t("没有符合当前过滤条件的命令记录")}
                 </div>
               ) : (
                 filteredConsole.map((entry, idx) => {
@@ -1115,7 +1088,7 @@ export default function App() {
                         <span className="console-cmd">{cmdText}</span>
                         {!expanded && firstOut && <span className="console-preview">{firstOut}</span>}
                       </div>
-                      {expanded && <pre className="console-output">{entry.output.trim() || "（无输出）"}</pre>}
+                      {expanded && <pre className="console-output">{entry.output.trim() || t("（无输出）")}</pre>}
                     </div>
                   );
                 })
@@ -1130,25 +1103,25 @@ export default function App() {
             <>
               <button
                 className="status-item btn-reset"
-                title="切换到提交视图查看更改"
+                title={t("切换到提交视图查看更改")}
                 onClick={() => sendRepoCommand({ root: activeRoot, action: "view", value: "commit" })}
               >
-                <span>分支：{activeSummary?.detached ? "游离状态" : activeSummary?.branch ?? "…"}</span>
-                {(activeSummary?.ahead ?? 0) > 0 && <span className="status-meta">领先 {activeSummary!.ahead}</span>}
-                {(activeSummary?.behind ?? 0) > 0 && <span className="status-meta">落后 {activeSummary!.behind}</span>}
+                <span>{t("分支：{v0}", { v0: (activeSummary?.detached ? t("游离状态") : activeSummary?.branch ?? "…") })}</span>
+                {(activeSummary?.ahead ?? 0) > 0 && <span className="status-meta">{t("领先{v0}", { v0: (activeSummary!.ahead) })}</span>}
+                {(activeSummary?.behind ?? 0) > 0 && <span className="status-meta">{t("落后{v0}", { v0: (activeSummary!.behind) })}</span>}
               </button>
               <span className="status-sep">|</span>
               <button
                 className="status-item btn-reset"
-                title="打开提交视图"
+                title={t("打开提交视图")}
                 onClick={() => sendRepoCommand({ root: activeRoot, action: "view", value: "commit" })}
               >
-                {(activeSummary?.changes ?? 0) > 0 ? `${activeSummary!.changes} 个未提交更改` : "工作区干净"}
+                {(activeSummary?.changes ?? 0) > 0 ? t("{v0}个未提交更改", { v0: (activeSummary!.changes) }) : t("工作区干净")}
               </button>
               {activeSummary?.operation && (
                 <>
                   <span className="status-sep">|</span>
-                  <span className="status-warn">正在{operationLabel(activeSummary.operation)}</span>
+                  <span className="status-warn">{t("正在{v0}", { v0: (operationLabel(activeSummary.operation)) })}</span>
                 </>
               )}
               <span className="status-path" title={activeRoot}>
@@ -1156,20 +1129,20 @@ export default function App() {
               </span>
             </>
           ) : (
-            <span className="status-item">就绪</span>
+            <span className="status-item">{t("就绪")}</span>
           )}
           <div className="spacer" />
-          <button className="status-item btn-reset" title="键盘快捷键 (⌘/)" onClick={() => setShortcutsOpen(true)}>
+          <button className="status-item btn-reset" title={t("键盘快捷键 (⌘/)")} onClick={() => setShortcutsOpen(true)}>
             <Icon name="keyboard" size={13} />
-            <span>快捷键</span>
+            <span>{t("快捷键")}</span>
           </button>
           <button
             className={`status-item status-console-btn btn-reset ${consoleOpen ? "active" : ""}`}
-            title="显示 / 隐藏 Git 命令控制台 (⌘J)"
+            title={t("显示 / 隐藏 Git 命令控制台 (⌘J)")}
             onClick={() => setConsoleOpen((v) => !v)}
           >
             <Icon name="terminal" size={13} />
-            <span>控制台</span>
+            <span>{t("控制台")}</span>
           </button>
         </footer>
 
@@ -1204,6 +1177,164 @@ export default function App() {
           </div>
         )}
       </div>
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onOpenShortcuts={() => {
+          setSettingsOpen(false);
+          setShortcutsOpen(true);
+        }}
+      />
     </ToastContext.Provider>
+  );
+}
+
+
+interface BranchSwitcherPopoverProps {
+  open: boolean;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  onClose: () => void;
+  root: string | null;
+  onOpenWorktree: (path: string) => void;
+  onCommand: (action: string, value?: string) => void;
+}
+
+function BranchSwitcherPopover({ open, anchorRef, onClose, root, onOpenWorktree, onCommand }: BranchSwitcherPopoverProps) {
+  useLang();
+  const [data, setData] = useState<BranchList | null>(null);
+  const [q, setQ] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  useEffect(() => {
+    if (!open || !root) return;
+    setQ("");
+    setActiveIdx(0);
+    let alive = true;
+    api.getBranches(root).then((d) => alive && setData(d)).catch(() => alive && setData(null));
+    return () => {
+      alive = false;
+    };
+  }, [open, root]);
+
+  const kw = q.trim().toLowerCase();
+  const locals = (data?.locals ?? []).filter((b) => !kw || b.name.toLowerCase().includes(kw));
+  const remotes = (data?.remotes ?? []).filter((b) => !kw || b.name.toLowerCase().includes(kw)).slice(0, 40);
+  const rows: { kind: "local" | "remote"; branch: (typeof locals)[number] }[] = [
+    ...locals.map((b) => ({ kind: "local" as const, branch: b })),
+    ...remotes.map((b) => ({ kind: "remote" as const, branch: b })),
+  ];
+
+  useEffect(() => {
+    if (activeIdx >= rows.length) setActiveIdx(Math.max(0, rows.length - 1));
+  }, [rows.length, activeIdx]);
+
+  const runRow = (idx: number) => {
+    const r = rows[idx];
+    if (!r || !root) return;
+    const b = r.branch;
+    onClose();
+    if (r.kind === "local") {
+      if (b.worktreePath) {
+        onOpenWorktree(b.worktreePath);
+      } else if (!b.current) {
+        onCommand("checkout", b.name);
+      }
+    } else {
+      onCommand("checkoutRemote", b.name);
+    }
+  };
+
+  return (
+    <Popover open={open} anchorRef={anchorRef} onClose={onClose} width={336} maxHeight={460} className="branch-pop">
+      <div className="popover-search">
+        <Icon name="search" size={13} className="search-icon" />
+        <input
+          autoFocus
+          placeholder={t("搜索本地或远程分支…")}
+          value={q}
+          onChange={(e) => {
+            setQ(e.target.value);
+            setActiveIdx(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setActiveIdx((i) => Math.min(rows.length - 1, i + 1));
+            } else if (e.key=== "ArrowUp") {
+              e.preventDefault();
+              setActiveIdx((i) => Math.max(0, i - 1));
+            } else if (e.key=== "Enter") {
+              e.preventDefault();
+              runRow(activeIdx);
+            }
+          }}
+        />
+      </div>
+      <div className="branch-pop-list">
+        {!data ? (
+          <div className="popover-empty">{t("正在读取分支…")}</div>
+        ) : rows.length === 0 ? (
+          <div className="popover-empty">{t("无匹配分支")}</div>
+        ) : (
+          <>
+            {locals.length > 0 && <div className="branch-section-head">{t("本地分支")}</div>}
+            {locals.map((b, i) => (
+              <button
+                key={b.fullRef}
+                type="button"
+                className={`branch-option ${b.current ? "current" : ""} ${i === activeIdx ? "active" : ""}`}
+                onMouseEnter={() => setActiveIdx(i)}
+                onClick={() => runRow(i)}
+              >
+                <span className="branch-opt-check">{b.current && <Icon name="check" size={12} />}</span>
+                <Icon name={b.worktreePath ? "worktree" : "branch"} size={13} className="branch-opt-icon" />
+                <span className="branch-opt-name" title={b.subject}>{b.name}</span>
+                {b.worktreePath && <span className="branch-wt-pill" title={t("工作树：{v0}", { v0: (b.worktreePath) })}>{t("工作树")}</span>}
+              </button>
+            ))}
+            {remotes.length > 0 && (
+              <>
+                <div className="branch-section-head">{t("远程分支（点击创建本地跟踪分支）")}</div>
+                {remotes.map((b, k) => {
+                  const idx = locals.length + k;
+                  return (
+                    <button
+                      key={b.fullRef}
+                      type="button"
+                      className={`branch-option remote ${idx === activeIdx ? "active" : ""}`}
+                      onMouseEnter={() => setActiveIdx(idx)}
+                      onClick={() => runRow(idx)}
+                    >
+                      <span className="branch-opt-check" />
+                      <Icon name="remote" size={13} className="branch-opt-icon" />
+                      <span className="branch-opt-name">{b.name}</span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+          </>
+        )}
+      </div>
+      <div className="branch-pop-foot">
+        <button
+          type="button"
+          className="branch-foot-btn"
+          onClick={() => {
+            onClose();
+            onCommand("newBranch");
+          }}
+        >
+          <Icon name="plus" size={13} />{t("新建分支…")}</button>
+        <button
+          type="button"
+          className="branch-foot-btn"
+          onClick={() => {
+            onClose();
+            onCommand("view", "branches");
+          }}
+        >{t("管理分支与标签")}</button>
+      </div>
+    </Popover>
   );
 }

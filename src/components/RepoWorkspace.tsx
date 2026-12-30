@@ -5,6 +5,10 @@ import {
   type BranchInfo,
   type BranchList,
   type CommitDetail,
+  type CommitFile,
+  type CommitItem,
+  type GraphRow,
+  type RefChip,
   type DiffResult,
   type FilePatch,
   type LogResult,
@@ -42,6 +46,8 @@ import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { ConfirmModal, FormModal, type FieldSpec, type FormAction } from "./Modals";
 import { PromptModal } from "./PromptModal";
 import { ConflictModal } from "./ConflictModal";
+import { Popover } from "./Popover";
+import { t, useLang } from "../i18n";
 import { useToast } from "../toast";
 
 export type ViewKey = "commit" | "log" | "branches" | "worktrees" | "stashes";
@@ -102,6 +108,7 @@ export function RepoWorkspace({
   onOpenInNewWindow,
   onCloseSelf,
 }: RepoWorkspaceProps) {
+  useLang();
   const showToast = useToast();
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -130,9 +137,37 @@ export function RepoWorkspace({
   const [commitDiff, setCommitDiff] = useState<DiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [detailParent, setDetailParent] = useState<string | null>(null);
-  const [logLayout, setLogLayout] = useStoredSize("gitnest.sz.logLayoutMode", 0, 0, 1); // 0 左右, 1 上下
-  const [detailFilesW, setDetailFilesW] = useStoredSize("gitnest.sz.detailFilesW", 310, 210, 900);
-  const [detailFilesH, setDetailFilesH] = useStoredSize("gitnest.sz.detailFilesH", 220, 120, 560);
+  const [detailFilesW, setDetailFilesW] = useStoredSize("gitnest.sz.logInspW", 288, 220, 900);
+  const [authorFilter, setAuthorFilter] = useState("");
+  const [logDensity, setLogDensity] = useState<"compact" | "comfortable">(() => {
+    try {
+      return localStorage.getItem("gitnest.log.density") === "compact" ? "compact" : "comfortable";
+    } catch {
+      return "comfortable";
+    }
+  });
+  const [showAuthorCol, setShowAuthorCol] = useState(() => {
+    try {
+      return localStorage.getItem("gitnest.log.showAuthor") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [showDateCol, setShowDateCol] = useState(() => {
+    try {
+      return localStorage.getItem("gitnest.log.showDate") !== "0";
+    } catch {
+      return true;
+    }
+  });
+  const [bodyExpanded, setBodyExpanded] = useState(false);
+  const [commitTreeGrouped, setCommitTreeGrouped] = useState(false);
+  const [refFilterOpen, setRefFilterOpen] = useState(false);
+  const [authorFilterOpen, setAuthorFilterOpen] = useState(false);
+  const refFilterBtnRef = useRef<HTMLButtonElement>(null);
+  const authorFilterBtnRef = useRef<HTMLButtonElement>(null);
+  const navHistRef = useRef<{ items: string[]; pos: number }>({ items: [], pos: -1 });
+  const [, setNavTick] = useState(0);
 
   // Commit state
   const [commitMode, setCommitMode] = useState<"changelist" | "staging">("changelist");
@@ -183,7 +218,8 @@ export function RepoWorkspace({
   const [conflictFile, setConflictFile] = useState<string | null>(null);
 
   // Splitter sizes (persisted per layout slot)
-  const [logLeftW, setLogLeftW] = useStoredSize("gitnest.sz.logLeft", 390, 250, 1400);
+  const defaultLogTableW = Math.round(Math.min(680, Math.max(470, window.innerWidth * 0.44)));
+  const [logLeftW, setLogLeftW] = useStoredSize("gitnest.sz.logTableW", defaultLogTableW, 360, 1400);
   const [commitLeftW, setCommitLeftW] = useStoredSize("gitnest.sz.commitLeft", 430, 320, 1200);
   const [commitFormH, setCommitFormH] = useStoredSize("gitnest.sz.commitFormH", 178, 104, 520);
   const [branchesLeftW, setBranchesLeftW] = useStoredSize("gitnest.sz.branchesLeft", 290, 210, 800);
@@ -207,7 +243,7 @@ export function RepoWorkspace({
   const runOp = useCallback(
     async (label: string, fn: () => Promise<OpResult>, okText?: string, refresh = true): Promise<OpResult | null> => {
       if (busy) {
-        showToast("正在执行其他操作，请稍候", "info");
+        showToast(t("正在执行其他操作，请稍候"), "info");
         return null;
       }
       setBusy(true);
@@ -215,14 +251,14 @@ export function RepoWorkspace({
       try {
         const res = await fn();
         if (res.success) {
-          showToast(okText ?? `${label}完成`, "ok");
+          showToast(okText ?? t("{v0}完成", { v0: (label) }), "ok");
         } else {
           showToast(friendlyFailure(label, res.output, res.friendly), "error");
         }
         if (refresh) setTick((t) => t + 1);
         return res;
       } catch (e) {
-        showToast(cleanErrorText(e, `${label}失败`), "error");
+        showToast(cleanErrorText(e, t("{v0}失败", { v0: (label) })), "error");
         return null;
       } finally {
         setBusy(false);
@@ -315,6 +351,16 @@ export function RepoWorkspace({
     });
   }, [status, repo, root, view, stashes.length, worktrees.length, onSummary]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem("gitnest.log.density", logDensity);
+      localStorage.setItem("gitnest.log.showAuthor", showAuthorCol ? "1" : "0");
+      localStorage.setItem("gitnest.log.showDate", showDateCol ? "1" : "0");
+    } catch {
+      /* ignore */
+    }
+  }, [logDensity, showAuthorCol, showDateCol]);
+
   // Log loading
   useEffect(() => {
     if (view !== "log" || !repo) return;
@@ -331,7 +377,7 @@ export function RepoWorkspace({
         );
       })
       .catch((e) => {
-        if (!cancelled) showToast(`读取提交日志失败：${errorMessage(e)}`, "error");
+        if (!cancelled) showToast(t("读取提交日志失败：{v0}", { v0: (errorMessage(e)) }), "error");
       })
       .finally(() => {
         if (!cancelled) setLogLoading(false);
@@ -346,12 +392,13 @@ export function RepoWorkspace({
     if (!selectedOid || (view !== "log" && view !== "commit")) return;
     let cancelled = false;
     setDetailParent(null);
+    setBodyExpanded(false);
     api
       .getCommitDetail(root, selectedOid, null)
       .then((d) => {
         if (cancelled) return;
         setCommitDetail(d);
-        setSelectedCommitFile((prev) => (prev && d.files.some((f) => f.path === prev) ? prev : d.files[0]?.path ?? null));
+        setSelectedCommitFile(d.files[0]?.path ?? null);
       })
       .catch(() => {
         if (!cancelled) setCommitDetail(null);
@@ -495,14 +542,14 @@ export function RepoWorkspace({
   // -------------------------------------------------------------------------
 
   const doFetch = useCallback(
-    () => void runOp("获取远程更新", () => api.fetchRepo(root), "已获取远程更新"),
+    () => void runOp(t("获取远程更新"), () => api.fetchRepo(root), t("已获取远程更新")),
     [runOp, root]
   );
 
   const doPull = useCallback(
     (mode: "merge" | "rebase" | "ff-only" = "merge") => {
-      const label = mode === "rebase" ? "拉取并变基" : mode === "ff-only" ? "拉取（仅快进）" : "拉取";
-      void runOp(label, () => api.pullRepo(root, mode), `${label}完成`);
+      const label = mode === "rebase" ? t("拉取并变基") : mode === "ff-only" ? t("拉取（仅快进）") : t("拉取");
+      void runOp(label, () => api.pullRepo(root, mode), t("{v0}完成", { v0: (label) }));
     },
     [runOp, root]
   );
@@ -511,23 +558,23 @@ export function RepoWorkspace({
     (force = false) => {
       if (force) {
         setConfirm({
-          title: "强制推送（安全模式）",
+          title: t("强制推送（安全模式）"),
           message:
-            "将使用 --force-with-lease 安全强推当前分支。若远程在你获取更新后又有了新提交，推送会被拒绝以保护他人工作。仅在没有上游分支或推送被拒绝时使用。确定继续吗？",
-          confirmLabel: "强制推送",
+            t("将使用 --force-with-lease 安全强推当前分支。若远程在你获取更新后又有了新提交，推送会被拒绝以保护他人工作。仅在没有上游分支或推送被拒绝时使用。确定继续吗？"),
+          confirmLabel: t("强制推送"),
           danger: true,
           onConfirm: () => {
-            void runOp("强制推送", () => api.pushRepo(root, "force"), "已强制推送");
+            void runOp(t("强制推送"), () => api.pushRepo(root, "force"), t("已强制推送"));
           },
         });
         return;
       }
       const hasUpstream = Boolean(status?.upstream);
-      const label = hasUpstream ? "推送当前分支" : "首次推送并设置上游分支";
+      const label = hasUpstream ? t("推送当前分支") : t("首次推送并设置上游分支");
       void runOp(
         label,
         () => api.pushRepo(root, hasUpstream ? "default" : "set-upstream"),
-        hasUpstream ? "推送成功" : "推送成功，已自动关联上游分支"
+        hasUpstream ? t("推送成功") : t("推送成功，已自动关联上游分支")
       );
     },
     [runOp, root, status?.upstream]
@@ -535,7 +582,7 @@ export function RepoWorkspace({
 
   const doCheckout = useCallback(
     (name: string) => {
-      void runOp(`切换到分支 ${name}`, () => api.checkoutBranch(root, name), `已切换到分支 ${name}`);
+      void runOp(t("切换到分支{v0}", { v0: (name) }), () => api.checkoutBranch(root, name), t("已切换到分支{v0}", { v0: (name) }));
     },
     [runOp, root]
   );
@@ -546,17 +593,17 @@ export function RepoWorkspace({
       const localExists = branches?.locals.some((l) => l.name === shortName);
       if (localExists) {
         setConfirm({
-          title: "切换到已有本地分支？",
-          message: `本地已存在同名分支 ${shortName}。你可以直接切换到该本地分支，或基于 ${b.name} 强制创建一个新名称的跟踪分支。`,
-          confirmLabel: `切换到 ${shortName}`,
+          title: t("切换到已有本地分支？"),
+          message: t("本地已存在同名分支{v0}。你可以直接切换到该本地分支，或基于{v1}强制创建一个新名称的跟踪分支。", { v0: (shortName), v1: (b.name) }),
+          confirmLabel: t("切换到{v0}", { v0: (shortName) }),
           onConfirm: () => doCheckout(shortName),
         });
         return;
       }
       void runOp(
-        `检出远程分支 ${b.name}`,
+        t("检出远程分支{v0}", { v0: (b.name) }),
         () => api.createBranch(root, shortName, b.name, true),
-        `已基于 ${b.name} 创建并切换到本地分支 ${shortName}`
+        t("已基于{v0}创建并切换到本地分支{v1}", { v0: (b.name), v1: (shortName) })
       );
     },
     [branches?.locals, doCheckout, runOp, root]
@@ -564,12 +611,12 @@ export function RepoWorkspace({
 
   const doMerge = useCallback(
     (name: string) => {
-      const cur = status?.branch ?? "当前分支";
+      const cur = status?.branch ?? t("当前分支");
       setConfirm({
-        title: "合并分支",
-        message: `确定将 ${name} 合并到当前分支 ${cur} 吗？`,
-        confirmLabel: "合并",
-        onConfirm: () => void runOp(`合并 ${name}`, () => api.mergeBranch(root, name), `已合并 ${name}`),
+        title: t("合并分支"),
+        message: t("确定将{v0}合并到当前分支{v1}吗？", { v0: (name), v1: (cur) }),
+        confirmLabel: t("合并"),
+        onConfirm: () => void runOp(t("合并{v0}", { v0: (name) }), () => api.mergeBranch(root, name), t("已合并{v0}", { v0: (name) })),
       });
     },
     [runOp, root, status?.branch]
@@ -577,12 +624,12 @@ export function RepoWorkspace({
 
   const doRebase = useCallback(
     (name: string) => {
-      const cur = status?.branch ?? "当前分支";
+      const cur = status?.branch ?? t("当前分支");
       setConfirm({
-        title: "变基",
-        message: `确定将当前分支 ${cur} 变基到 ${name} 吗？变基会重写当前分支上尚未推送的提交历史。`,
-        confirmLabel: "开始变基",
-        onConfirm: () => void runOp(`变基到 ${name}`, () => api.rebaseBranch(root, name), `已变基到 ${name}`),
+        title: t("变基"),
+        message: t("确定将当前分支{v0}变基到{v1}吗？变基会重写当前分支上尚未推送的提交历史。", { v0: (cur), v1: (name) }),
+        confirmLabel: t("开始变基"),
+        onConfirm: () => void runOp(t("变基到{v0}", { v0: (name) }), () => api.rebaseBranch(root, name), t("已变基到{v0}", { v0: (name) })),
       });
     },
     [runOp, root, status?.branch]
@@ -591,15 +638,15 @@ export function RepoWorkspace({
   const doReset = useCallback(
     (oid: string, mode: "soft" | "mixed" | "hard") => {
       if (mode !== "hard") {
-        void runOp("重置分支", () => api.resetTo(root, oid, mode), mode === "soft" ? "已软重置（更改保留在暂存区与工作区）" : "已混合重置（更改保留在工作区）");
+        void runOp(t("重置分支"), () => api.resetTo(root, oid, mode), mode === "soft" ? t("已软重置（更改保留在暂存区与工作区）") : t("已混合重置（更改保留在工作区）"));
         return;
       }
       setConfirm({
-        title: `硬重置到 ${oid.slice(0, 8)}`,
-        message: `当前分支将硬重置（--hard）到提交 ${oid.slice(0, 8)}。\n暂存区和工作区所有未提交的更改都将被丢弃，此操作不可撤销！`,
-        confirmLabel: "确认硬重置",
+        title: t("硬重置到{v0}", { v0: (oid.slice(0, 8)) }),
+        message: t("当前分支将硬重置（--hard）到提交{v0}。\n暂存区和工作区所有未提交的更改都将被丢弃，此操作不可撤销！", { v0: (oid.slice(0, 8)) }),
+        confirmLabel: t("确认硬重置"),
         danger: true,
-        onConfirm: () => void runOp("硬重置分支", () => api.resetTo(root, oid, mode), "已硬重置当前分支"),
+        onConfirm: () => void runOp(t("硬重置分支"), () => api.resetTo(root, oid, mode), t("已硬重置当前分支")),
       });
     },
     [runOp, root]
@@ -608,18 +655,18 @@ export function RepoWorkspace({
   const openResetModeForm = useCallback(
     (oid: string) => {
       setForm({
-        title: "重置当前分支",
-        subtitle: `目标提交：${oid.slice(0, 8)}`,
+        title: t("重置当前分支"),
+        subtitle: t("目标提交：{v0}", { v0: (oid.slice(0, 8)) }),
         fields: [
           {
             key: "mode",
-            label: "选择重置方式",
+            label: t("选择重置方式"),
             type: "radio",
             initial: "mixed",
             options: [
-              { value: "soft", label: "软重置（--soft）：只移动分支指针，暂存区和工作区完全不动" },
-              { value: "mixed", label: "混合重置（--mixed）：移动分支指针并清空暂存区，工作区修改保留" },
-              { value: "hard", label: "硬重置（--hard）：彻底丢弃暂存区和工作区的未提交更改" },
+              { value: "soft", label: t("软重置（--soft）：只移动分支指针，暂存区和工作区完全不动") },
+              { value: "mixed", label: t("混合重置（--mixed）：移动分支指针并清空暂存区，工作区修改保留") },
+              { value: "hard", label: t("硬重置（--hard）：彻底丢弃暂存区和工作区的未提交更改") },
             ],
           },
         ],
@@ -636,13 +683,13 @@ export function RepoWorkspace({
   const doDeleteBranch = useCallback(
     (name: string) => {
       setConfirm({
-        title: "删除本地分支",
-        message: `确定删除本地分支 ${name} 吗？已合并的分支会直接删除；未合并的分支默认拒绝删除。`,
-        confirmLabel: "删除",
+        title: t("删除本地分支"),
+        message: t("确定删除本地分支{v0}吗？已合并的分支会直接删除；未合并的分支默认拒绝删除。", { v0: (name) }),
+        confirmLabel: t("删除"),
         danger: true,
-        checkboxLabel: "强制删除（即使存在尚未合并的提交）",
+        checkboxLabel: t("强制删除（即使存在尚未合并的提交）"),
         onConfirm: (force) => {
-          void runOp("删除分支", () => api.deleteBranch(root, name, force), `已删除分支 ${name}`);
+          void runOp(t("删除分支"), () => api.deleteBranch(root, name, force), t("已删除分支{v0}", { v0: (name) }));
         },
       });
     },
@@ -652,11 +699,11 @@ export function RepoWorkspace({
   const doRenameBranch = useCallback(
     (b: BranchInfo) => {
       setPrompt({
-        title: "重命名分支",
-        label: `将分支 ${b.name} 重命名为`,
+        title: t("重命名分支"),
+        label: t("将分支{v0}重命名为", { v0: (b.name) }),
         initial: b.name,
         onSubmit: (next) => {
-          void runOp("重命名分支", () => api.renameBranch(root, b.name, next), `已重命名为 ${next}`);
+          void runOp(t("重命名分支"), () => api.renameBranch(root, b.name, next), t("已重命名为{v0}", { v0: (next) }));
         },
       });
     },
@@ -666,11 +713,11 @@ export function RepoWorkspace({
   const doCreateBranch = useCallback(
     (start: string | null, label: string) => {
       setPrompt({
-        title: "新建分支",
-        label: start ? `基于 ${label} 创建新分支` : "输入新分支名称（基于当前 HEAD）",
+        title: t("新建分支"),
+        label: start ? t("基于{v0}创建新分支", { v0: (label) }) : t("输入新分支名称（基于当前 HEAD）"),
         placeholder: "feature/my-feature",
         onSubmit: (name) => {
-          void runOp("创建分支", () => api.createBranch(root, name, start, true), `已创建并切换到分支 ${name}`);
+          void runOp(t("创建分支"), () => api.createBranch(root, name, start, true), t("已创建并切换到分支{v0}", { v0: (name) }));
         },
       });
     },
@@ -680,11 +727,11 @@ export function RepoWorkspace({
   const doCreateTag = useCallback(
     (oid: string) => {
       setPrompt({
-        title: "创建标签",
-        label: `在提交 ${oid.slice(0, 8)} 上创建标签`,
+        title: t("创建标签"),
+        label: t("在提交{v0}上创建标签", { v0: (oid.slice(0, 8)) }),
         placeholder: "v1.0.0",
         onSubmit: (name) => {
-          void runOp("创建标签", () => api.createTag(root, name, oid), `已创建标签 ${name}`);
+          void runOp(t("创建标签"), () => api.createTag(root, name, oid), t("已创建标签{v0}", { v0: (name) }));
         },
       });
     },
@@ -741,7 +788,7 @@ export function RepoWorkspace({
 
   const doCommitChangelist = async (andPush: boolean) => {
     if (!commitMessage.trim()) {
-      showToast("请填写提交信息", "info");
+      showToast(t("请填写提交信息"), "info");
       return;
     }
     setCommitting(true);
@@ -752,7 +799,7 @@ export function RepoWorkspace({
           ? await api.commitHunks(root, commitMessage, amend, patches)
           : await api.commit(root, commitMessage, checkedFiles, amend);
       if (res.success) {
-        showToast(patches.length > 0 ? "已提交所选差异块" : "提交成功", "ok");
+        showToast(patches.length > 0 ? t("已提交所选差异块") : t("提交成功"), "ok");
         setCommitMessage("");
         setAmend(false);
         setHunkSelection({});
@@ -764,10 +811,10 @@ export function RepoWorkspace({
           setTick((t) => t + 1);
         }
       } else {
-        showToast(res.friendly || "提交未完成，请查看控制台", "error");
+        showToast(res.friendly || t("提交未完成，请查看控制台"), "error");
       }
     } catch (e) {
-      showToast(`提交失败：${errorMessage(e)}`, "error");
+      showToast(t("提交失败：{v0}", { v0: (errorMessage(e)) }), "error");
     } finally {
       setCommitting(false);
       setBusy(false);
@@ -777,23 +824,23 @@ export function RepoWorkspace({
 
   const doCommitStaged = async (andPush: boolean) => {
     if (!commitMessage.trim()) {
-      showToast("请填写提交信息", "info");
+      showToast(t("请填写提交信息"), "info");
       return;
     }
     setCommitting(true);
     try {
       const res = await api.commitIndex(root, commitMessage, amend);
       if (res.success) {
-        showToast(amend ? "已修订上次提交" : "提交成功", "ok");
+        showToast(amend ? t("已修订上次提交") : t("提交成功"), "ok");
         setCommitMessage("");
         setAmend(false);
         if (andPush) doPush(false);
         else setTick((t) => t + 1);
       } else {
-        showToast(res.friendly || "提交未完成，请查看控制台", "error");
+        showToast(res.friendly || t("提交未完成，请查看控制台"), "error");
       }
     } catch (e) {
-      showToast(`提交失败：${errorMessage(e)}`, "error");
+      showToast(t("提交失败：{v0}", { v0: (errorMessage(e)) }), "error");
     } finally {
       setCommitting(false);
     }
@@ -801,12 +848,12 @@ export function RepoWorkspace({
 
   const stagePaths = async (paths: string[], okMsg?: string) => {
     if (paths.length === 0) return;
-    await runOp("暂存文件", () => api.stageFiles(root, paths), okMsg ?? `已暂存 ${paths.length} 个文件`);
+    await runOp(t("暂存文件"), () => api.stageFiles(root, paths), okMsg ?? t("已暂存{v0}个文件", { v0: (paths.length) }));
   };
 
   const unstagePaths = async (paths: string[]) => {
     if (paths.length === 0) return;
-    await runOp("取消暂存", () => api.unstageFiles(root, paths), `已取消暂存 ${paths.length} 个文件`);
+    await runOp(t("取消暂存"), () => api.unstageFiles(root, paths), t("已取消暂存{v0}个文件", { v0: (paths.length) }));
   };
 
   const discardPaths = (paths: string[]) => {
@@ -817,27 +864,27 @@ export function RepoWorkspace({
     });
     const trackedPaths = paths.filter((p) => !untrackedPaths.includes(p));
     setConfirm({
-      title: "放弃更改",
+      title: t("放弃更改"),
       message:
         untrackedPaths.length > 0
-          ? `确定放弃选中的 ${paths.length} 个文件的更改吗？其中 ${untrackedPaths.length} 个是未跟踪文件，放弃将从磁盘删除且无法恢复！`
-          : `确定放弃选中的 ${paths.length} 个文件在工作区中的更改吗？\n文件将恢复为暂存区（若有暂存）或 HEAD 的内容，已暂存的更改不会被清除。`,
+          ? t("确定放弃选中的{v0}个文件的更改吗？其中{v1}个是未跟踪文件，放弃将从磁盘删除且无法恢复！", { v0: (paths.length), v1: (untrackedPaths.length) })
+          : t("确定放弃选中的{v0}个文件在工作区中的更改吗？\n文件将恢复为暂存区（若有暂存）或 HEAD 的内容，已暂存的更改不会被清除。", { v0: (paths.length) }),
       files: paths,
-      confirmLabel: untrackedPaths.length > 0 ? "放弃并删除未跟踪文件" : "放弃更改",
+      confirmLabel: untrackedPaths.length > 0 ? t("放弃并删除未跟踪文件") : t("放弃更改"),
       danger: true,
       onConfirm: async (removeUntracked) => {
         if (trackedPaths.length > 0) {
-          await runOp("放弃工作区更改", () => api.discardFiles(root, trackedPaths, false), "已恢复所选文件");
+          await runOp(t("放弃工作区更改"), () => api.discardFiles(root, trackedPaths, false), t("已恢复所选文件"));
         }
         if (untrackedPaths.length > 0) {
           if (removeUntracked) {
-            await runOp("删除未跟踪文件", () => api.discardFiles(root, untrackedPaths, true), "已删除所选未跟踪文件");
+            await runOp(t("删除未跟踪文件"), () => api.discardFiles(root, untrackedPaths, true), t("已删除所选未跟踪文件"));
           } else {
-            showToast("已保留未跟踪文件", "info");
+            showToast(t("已保留未跟踪文件"), "info");
           }
         }
       },
-      checkboxLabel: untrackedPaths.length > 0 ? "同时删除未跟踪文件（默认不勾选则保留它们）" : undefined,
+      checkboxLabel: untrackedPaths.length > 0 ? t("同时删除未跟踪文件（默认不勾选则保留它们）") : undefined,
       initialChecked: untrackedPaths.length > 0 ? true : false,
     });
   };
@@ -862,75 +909,75 @@ export function RepoWorkspace({
       const defaultDest = `${parentDir}/${base}-${slug}`;
       const localOpts = (branches?.locals ?? []).map((b) => ({
         value: b.name,
-        label: `${b.name}${b.worktreePath ? `（已在工作树检出）` : b.current ? "（当前工作树）" : ""}`,
+        label: `${b.name}${b.worktreePath ? t("（已在工作树检出）") : b.current ? t("（当前工作树）") : ""}`,
       }));
 
       setForm({
-        title: "新建工作树",
-        subtitle: "工作树让你在同一仓库的不同目录同时检出多个分支，互不干扰。",
+        title: t("新建工作树"),
+        subtitle: t("工作树让你在同一仓库的不同目录同时检出多个分支，互不干扰。"),
         fields: [
           {
             key: "mode",
-            label: "创建方式",
+            label: t("创建方式"),
             type: "radio",
             initial: preset?.mode ?? "new",
             options: [
-              { value: "new", label: "创建新分支并检出（推荐）" },
-              { value: "existing", label: "检出已有本地分支（未在其他工作树检出）" },
-              { value: "detach", label: "按提交 / 标签 / 分支游离检出（不创建分支）" },
+              { value: "new", label: t("创建新分支并检出（推荐）") },
+              { value: "existing", label: t("检出已有本地分支（未在其他工作树检出）") },
+              { value: "detach", label: t("按提交 / 标签 / 分支游离检出（不创建分支）") },
             ],
           },
           {
             key: "branch",
-            label: "新分支名称",
+            label: t("新分支名称"),
             type: "text",
-            placeholder: "例如 feature/login",
+            placeholder: t("例如 feature/login"),
             initial: defaultBranch,
             showIf: (v) => v.mode === "new",
           },
           {
             key: "existingBranch",
-            label: "选择已有本地分支",
+            label: t("选择已有本地分支"),
             type: "select",
             options: localOpts.length
-              ? [{ value: "", label: "请选择要检出的本地分支…" }, ...localOpts]
-              : [{ value: "", label: "（暂无本地分支）" }],
+              ? [{ value: "", label: t("请选择要检出的本地分支…") }, ...localOpts]
+              : [{ value: "", label: t("（暂无本地分支）") }],
             showIf: (v) => v.mode === "existing",
           },
           {
             key: "start",
-            label: preset?.start ? "起点引用" : "起点（提交哈希、分支或标签，留空则基于当前 HEAD）",
+            label: preset?.start ? t("起点引用") : t("起点（提交哈希、分支或标签，留空则基于当前 HEAD）"),
             type: "text",
-            placeholder: "留空使用当前分支最新提交",
+            placeholder: t("留空使用当前分支最新提交"),
             initial: preset?.start ?? "",
             showIf: (v) => v.mode !== "existing",
           },
           {
             key: "dest",
-            label: "工作树目录路径",
+            label: t("工作树目录路径"),
             type: "text",
             initial: defaultDest,
-            placeholder: "输入目录路径，支持 ~/ 开头",
+            placeholder: t("输入目录路径，支持 ~/ 开头"),
             browseDirectory: true,
-            hint: "目标目录应为空目录或尚不存在；可以使用 ~/ 开头的家目录路径。",
+            hint: t("目标目录应为空目录或尚不存在；可以使用 ~/ 开头的家目录路径。"),
           },
           {
             key: "openAfter",
-            label: "创建完成后在当前窗口中打开此工作树（作为新标签页）",
+            label: t("创建完成后在当前窗口中打开此工作树（作为新标签页）"),
             type: "checkbox",
             initial: true,
             showIf: () => true,
           },
         ],
         actions: [
-          { id: "create", label: "创建工作树", primary: true },
-          { id: "new-window", label: "创建并在新窗口打开" },
+          { id: "create", label: t("创建工作树"), primary: true },
+          { id: "new-window", label: t("创建并在新窗口打开") },
         ],
         validate: (v) => {
           const dest = String(v.dest ?? "").trim();
-          if (!dest) return "请填写工作树目录路径";
-          if (v.mode === "new" && !String(v.branch ?? "").trim()) return "请填写新分支名称";
-          if (v.mode === "existing" && !String(v.existingBranch ?? "")) return "请选择已有本地分支";
+          if (!dest) return t("请填写工作树目录路径");
+          if (v.mode === "new" && !String(v.branch ?? "").trim()) return t("请填写新分支名称");
+          if (v.mode === "existing" && !String(v.existingBranch ?? "")) return t("请选择已有本地分支");
           return null;
         },
         onSubmit: (values, action) => {
@@ -944,7 +991,7 @@ export function RepoWorkspace({
                 : null;
           const start = mode === "existing" ? null : String(values.start ?? "").trim() || null;
           void (async () => {
-            const res = await runOp("创建工作树", () => api.addWorktree(root, dest, mode, branch, start), "工作树创建成功");
+            const res = await runOp(t("创建工作树"), () => api.addWorktree(root, dest, mode, branch, start), t("工作树创建成功"));
             if (!res?.success) return;
             if (action === "new-window") {
               onOpenInNewWindow(dest);
@@ -963,22 +1010,22 @@ export function RepoWorkspace({
       void (async () => {
         if (busy) return;
         setBusy(true);
-        setBusyLabel("移除工作树");
+        setBusyLabel(t("移除工作树"));
         try {
           const res = await api.removeWorktree(root, wt.path, false);
           if (res.success) {
-            showToast("已移除工作树", "ok");
+            showToast(t("已移除工作树"), "ok");
             setTick((t) => t + 1);
             return;
           }
           setConfirm({
-            title: "普通移除失败，是否强制移除？",
-            message: `${friendlyFailure("移除工作树", res.output, res.friendly)}。\n\n如果工作树中有未提交或未跟踪的文件，或目录已被手动删除，普通移除会被拒绝。强制移除会删除整个工作树目录，未提交更改将永久丢失。确定继续吗？`,
+            title: t("普通移除失败，是否强制移除？"),
+            message: t("{v0}。\n\n如果工作树中有未提交或未跟踪的文件，或目录已被手动删除，普通移除会被拒绝。强制移除会删除整个工作树目录，未提交更改将永久丢失。确定继续吗？", { v0: (friendlyFailure(t("移除工作树"), res.output, res.friendly)) }),
             files: [wt.path],
-            confirmLabel: "强制移除",
+            confirmLabel: t("强制移除"),
             danger: true,
             onConfirm: () => {
-              void runOp("强制移除工作树", () => api.removeWorktree(root, wt.path, true), "已强制移除工作树");
+              void runOp(t("强制移除工作树"), () => api.removeWorktree(root, wt.path, true), t("已强制移除工作树"));
             },
           });
         } finally {
@@ -997,15 +1044,75 @@ export function RepoWorkspace({
   const filteredCommits = useMemo(() => {
     if (!logData) return [];
     const q = filter.trim().toLowerCase();
-    if (!q) return logData.commits;
-    return logData.commits.filter(
-      (c) =>
+    return logData.commits.filter((c) => {
+      if (authorFilter && c.author !== authorFilter) return false;
+      if (!q) return true;
+      return (
         c.subject.toLowerCase().includes(q) ||
         c.author.toLowerCase().includes(q) ||
         c.short.toLowerCase().includes(q) ||
         c.refs.some((r) => r.name.toLowerCase().includes(q))
-    );
-  }, [logData, filter]);
+      );
+    });
+  }, [logData, filter, authorFilter]);
+
+  const graphByOid = useMemo(() => {
+    const m = new Map<string, GraphRow>();
+    logData?.commits.forEach((c, i) => {
+      const g = logData.graph[i];
+      if (g) m.set(c.oid, g);
+    });
+    return m;
+  }, [logData]);
+
+  const uniqueAuthors = useMemo(() => {
+    const m = new Map<string, { name: string; email: string; count: number }>();
+    (logData?.commits ?? []).forEach((c) => {
+      const cur = m.get(c.author);
+      if (cur) cur.count += 1;
+      else m.set(c.author, { name: c.author, email: c.email, count: 1 });
+    });
+    return [...m.values()].sort((a, b) => b.count - a.count);
+  }, [logData]);
+
+  const commitDiffStats = useMemo(() => {
+    if (!commitDiff || commitDiff.binary) return null;
+    const p = parseDiff(commitDiff.text);
+    return { add: p.add, del: p.del };
+  }, [commitDiff]);
+
+  const selectCommit = (oid: string) => {
+    const h = navHistRef.current;
+    if (h.items[h.pos] !== oid) {
+      if (h.items.length === 0 && selectedOid && selectedOid !== oid) {
+        h.items = [selectedOid];
+        h.pos = 0;
+      }
+      const next = [...h.items.slice(0, h.pos + 1), oid];
+      h.items = next.length > 100 ? next.slice(next.length - 100) : next;
+      h.pos = h.items.length - 1;
+      setNavTick((n) => n + 1);
+    }
+    setSelectedOid(oid);
+  };
+
+  const navBackCommit = () => {
+    const h = navHistRef.current;
+    if (h.pos > 0) {
+      h.pos -= 1;
+      setNavTick((n) => n + 1);
+      setSelectedOid(h.items[h.pos]);
+    }
+  };
+
+  const navForwardCommit = () => {
+    const h = navHistRef.current;
+    if (h.pos >= 0 && h.pos < h.items.length - 1) {
+      h.pos += 1;
+      setNavTick((n) => n + 1);
+      setSelectedOid(h.items[h.pos]);
+    }
+  };
 
   const dirGroups = useMemo(() => groupByDirectory(entries), [entries]);
   const flatVisibleEntries = useMemo(() => {
@@ -1067,10 +1174,16 @@ export function RepoWorkspace({
         doPush(true);
         break;
       case "pushUpstream":
-        void runOp("首次推送并设置上游分支", () => api.pushRepo(root, "set-upstream"), "推送成功，已关联上游分支");
+        void runOp(t("首次推送并设置上游分支"), () => api.pushRepo(root, "set-upstream"), t("推送成功，已关联上游分支"));
         break;
       case "checkout":
         if (msg.value) doCheckout(msg.value);
+        break;
+      case "checkoutRemote":
+        if (msg.value) {
+          const rb = branches?.remotes.find((b) => b.name === msg.value);
+          if (rb) checkoutRemoteBranch(rb);
+        }
         break;
       case "openFileHistory":
         if (msg.value) {
@@ -1106,7 +1219,7 @@ export function RepoWorkspace({
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (menu || prompt || confirm || form || conflictFile) return;
+      if (menu || prompt || confirm || form || conflictFile || document.querySelector('[data-popover-panel]')) return;
       if (e.key === "Escape" && !isTypingTarget(e.target)) {
         return;
       }
@@ -1124,7 +1237,7 @@ export function RepoWorkspace({
         let idx = selectedOid ? filteredCommits.findIndex((c) => c.oid === selectedOid) : -1;
         idx = idx < 0 ? 0 : Math.max(0, Math.min(filteredCommits.length - 1, idx + dir));
         const oid = filteredCommits[idx].oid;
-        setSelectedOid(oid);
+        selectCommit(oid);
         setTimeout(() => {
           containerRef.current?.querySelector(`[data-oid="${oid}"]`)?.scrollIntoView({ block: "nearest" });
         }, 0);
@@ -1189,6 +1302,10 @@ export function RepoWorkspace({
     selectedWorktree,
   ]);
 
+  useEffect(() => {
+    setMenu(null);
+  }, [view, root]);
+
   // -------------------------------------------------------------------------
   // Render helpers
   // -------------------------------------------------------------------------
@@ -1200,16 +1317,14 @@ export function RepoWorkspace({
           <div className="hero-icon warn">
             <Icon name="warning" size={30} />
           </div>
-          <h2>无法打开该仓库</h2>
-          <p className="muted">路径：{root}</p>
+          <h2>{t("无法打开该仓库")}</h2>
+          <p className="muted">{t("路径：{v0}", { v0: (root) })}</p>
           <div className="error-box" style={{ maxWidth: 560, margin: "8px auto" }}>
             {repoError}
           </div>
           <div className="action-row center" style={{ marginTop: 16 }}>
-            <button onClick={refreshAll}>重新尝试</button>
-            <button className="primary" onClick={onCloseSelf}>
-              关闭此标签页
-            </button>
+            <button onClick={refreshAll}>{t("重新尝试")}</button>
+            <button className="primary" onClick={onCloseSelf}>{t("关闭此标签页")}</button>
           </div>
         </div>
       </div>
@@ -1241,60 +1356,60 @@ export function RepoWorkspace({
     const contextItems: MenuItem[] = [
       ...(e.conflict
         ? [
-            { label: "解决冲突…", action: () => setConflictFile(e.path) },
+            { label: t("解决冲突…"), action: () => setConflictFile(e.path) },
             { separator: true },
           ]
         : []),
       {
-        label: "暂存所选文件",
+        label: t("暂存所选文件"),
         disabled: e.conflict,
         action: () =>
           void stagePaths(selectedChanges.has(e.path) && selectedChanges.size > 1 ? Array.from(selectedChanges) : [e.path]),
       },
       {
-        label: "取消暂存所选文件",
+        label: t("取消暂存所选文件"),
         disabled: e.conflict || badgeKind === "unstaged",
         action: () =>
           void unstagePaths(selectedChanges.has(e.path) && selectedChanges.size > 1 ? Array.from(selectedChanges) : [e.path]),
       },
       {
-        label: "放弃更改…",
+        label: t("放弃更改…"),
         danger: true,
         disabled: e.conflict,
         action: () =>
           discardPaths(selectedChanges.has(e.path) && selectedChanges.size > 1 ? Array.from(selectedChanges) : [e.path]),
       },
       {
-        label: "忽略此未跟踪文件…",
+        label: t("忽略此未跟踪文件…"),
         disabled: e.kind !== "untracked",
         action: () => {
           const targets =
             selectedChanges.has(e.path) && selectedChanges.size > 1 ? Array.from(selectedChanges) : [e.path];
           setConfirm({
-            title: "忽略未跟踪文件",
-            message: `确定忽略所选 ${targets.length} 个未跟踪文件吗？\n规则会追加到仓库的 .git/info/exclude，仅对当前这台机器生效，不会修改或提交项目里的 .gitignore 文件。`,
-            confirmLabel: "忽略",
-            onConfirm: () => void runOp("忽略文件", () => api.ignoreFiles(root, targets), "已写入忽略规则"),
+            title: t("忽略未跟踪文件"),
+            message: t("确定忽略所选{v0}个未跟踪文件吗？\n规则会追加到仓库的 .git/info/exclude，仅对当前这台机器生效，不会修改或提交项目里的 .gitignore 文件。", { v0: (targets.length) }),
+            confirmLabel: t("忽略"),
+            onConfirm: () => void runOp(t("忽略文件"), () => api.ignoreFiles(root, targets), t("已写入忽略规则")),
           });
         },
       },
       { separator: true },
       {
-        label: "查看此文件的完整历史",
+        label: t("查看此文件的完整历史"),
         action: () => {
           setFileFilter(e.path);
           setView("log");
         },
       },
       {
-        label: "复制文件路径",
+        label: t("复制文件路径"),
         action: () => {
           void navigator.clipboard.writeText(e.path);
-          showToast("已复制文件路径", "info");
+          showToast(t("已复制文件路径"), "info");
         },
       },
       {
-        label: "在访达中显示",
+        label: t("在访达中显示"),
         action: () => void api.revealInFinder(root, e.path),
       },
     ];
@@ -1334,7 +1449,7 @@ export function RepoWorkspace({
             setSelectedChange(e.path);
             return;
           }
-          if (commitMode === "changelist") {
+          if (commitMode=== "changelist") {
             setSelectedChange(e.path);
           } else {
             const kind = badgeKind === "staged" ? "staged" : "unstaged";
@@ -1373,8 +1488,8 @@ export function RepoWorkspace({
           {name}
         </span>
         {dir && <span className="change-file-dir">{dir}</span>}
-        {isStagedEntry(e) && badgeKind === "auto" && <span className="staged-tag">已暂存</span>}
-        {fileHunkCount > 0 && <span className="hunk-count-pill">已选 {fileHunkCount} 块</span>}
+        {isStagedEntry(e) && badgeKind === "auto" && <span className="staged-tag">{t("已暂存")}</span>}
+        {fileHunkCount > 0 && <span className="hunk-count-pill">{t("已选{v0}块", { v0: (fileHunkCount) })}</span>}
       </div>
     );
   };
@@ -1387,25 +1502,23 @@ export function RepoWorkspace({
     const totalHunks = totalHunkSelectionCount;
     const nothingToCommit = isStagedMode ? selectedCount === 0 : selectedCount === 0 && totalHunks === 0;
     const submitDisabled = committing || !commitMessage.trim() || nothingToCommit || conflicts.length > 0;
-    const primaryLabel = amend ? (isStagedMode ? "修订提交（暂存区）" : "修订提交") : `提交（${selectedCount} 个文件）`;
+    const primaryLabel = amend ? (isStagedMode ? t("修订提交（暂存区）") : t("修订提交")) : t("提交（{v0}个文件）", { v0: (selectedCount) });
 
     return (
       <div className="commit-form" style={{ height: commitFormH }}>
         <div className="commit-form-head">
-          <span className="commit-form-title">{amend ? "修订上次提交" : "提交更改"}</span>
+          <span className="commit-form-title">{amend ? t("修订上次提交") : t("提交更改")}</span>
           {totalHunks > 0 && (
             <button
               className="link-btn"
-              title="清除已勾选的差异块，恢复为按整个文件提交"
+              title={t("清除已勾选的差异块，恢复为按整个文件提交")}
               onClick={() => setHunkSelection({})}
-            >
-              清除 {totalHunks} 个所选差异块
-            </button>
+            >{t("清除{v0}个所选差异块", { v0: (totalHunks) })}</button>
           )}
         </div>
         <textarea
           className="commit-textarea"
-          placeholder={totalHunks > 0 ? `将仅提交勾选的 ${totalHunks} 个差异块…` : "输入提交信息（⌘Enter 提交）"}
+          placeholder={totalHunks > 0 ? t("将仅提交勾选的{v0}个差异块…", { v0: (totalHunks) }) : t("输入提交信息（⌘Enter 提交）")}
           value={commitMessage}
           spellCheck={false}
           onChange={(e) => setCommitMessage(e.target.value)}
@@ -1417,7 +1530,7 @@ export function RepoWorkspace({
           }}
         />
         <div className="commit-form-foot">
-          <label className="check-label" title="将当前更改并入上一次提交（会改写提交哈希）">
+          <label className="check-label" title={t("将当前更改并入上一次提交（会改写提交哈希）")}>
             <input
               type="checkbox"
               className="checkbox"
@@ -1426,24 +1539,22 @@ export function RepoWorkspace({
                 setAmend(e.target.checked);
               }}
             />
-            <span>修订上次提交</span>
+            <span>{t("修订上次提交")}</span>
           </label>
           <div className="spacer" />
           <button
             disabled={submitDisabled}
-            title="提交到本地仓库（快捷键 ⌘Enter）"
+            title={t("提交到本地仓库（快捷键 ⌘Enter）")}
             onClick={() => void (isStagedMode ? doCommitStaged(false) : doCommitChangelist(false))}
           >
-            {committing ? "提交中…" : primaryLabel}
+            {committing ? t("提交中…") : primaryLabel}
           </button>
           <button
             className="primary"
             disabled={submitDisabled}
-            title="提交到本地仓库，然后推送到远程"
+            title={t("提交到本地仓库，然后推送到远程")}
             onClick={() => void (isStagedMode ? doCommitStaged(true) : doCommitChangelist(true))}
-          >
-            提交并推送
-          </button>
+          >{t("提交并推送")}</button>
         </div>
       </div>
     );
@@ -1468,24 +1579,20 @@ export function RepoWorkspace({
                 <button
                   className={`seg-btn ${commitMode === "changelist" ? "active" : ""}`}
                   onClick={() => setCommitMode("changelist")}
-                  title="变更列表：勾选要提交的文件"
-                >
-                  变更列表
-                </button>
+                  title={t("变更列表：勾选要提交的文件")}
+                >{t("变更列表")}</button>
                 <button
                   className={`seg-btn ${commitMode === "staging" ? "active" : ""}`}
                   onClick={() => setCommitMode("staging")}
-                  title="暂存区：上半已暂存，下半未暂存"
-                >
-                  暂存区
-                </button>
+                  title={t("暂存区：上半已暂存，下半未暂存")}
+                >{t("暂存区")}</button>
               </div>
               <div className="panel-header-actions">
                 {commitMode === "changelist" && (
                   <>
                     <button
                       className={`icon-btn ${treeGrouped ? "active" : ""}`}
-                      title={treeGrouped ? "切换为平铺显示" : "按目录分组显示"}
+                      title={treeGrouped ? t("切换为平铺显示") : t("按目录分组显示")}
                       onClick={() => setTreeGrouped((v) => !v)}
                     >
                       <Icon name={treeGrouped ? "tree" : "flat"} size={15} />
@@ -1494,7 +1601,7 @@ export function RepoWorkspace({
                       className="link-btn"
                       onClick={() => setUnchecked(allChecked ? new Set(checkableEntries.map((e) => e.path)) : new Set())}
                     >
-                      {allChecked ? "取消全选" : "全选"}
+                      {allChecked ? t("取消全选") : t("全选")}
                     </button>
                   </>
                 )}
@@ -1504,13 +1611,13 @@ export function RepoWorkspace({
             {conflicts.length > 0 && (
               <div className="conflict-banner">
                 <Icon name="warning" size={14} />
-                <span>{conflicts.length} 个文件存在冲突，解决后才能提交</span>
+                <span>{t("{v0}个文件存在冲突，解决后才能提交", { v0: (conflicts.length) })}</span>
               </div>
             )}
 
             <div className="change-scroll">
               {entries.length === 0 ? (
-                <div className="empty-state small">工作区干净，没有未提交的更改</div>
+                <div className="empty-state small">{t("工作区干净，没有未提交的更改")}</div>
               ) : commitMode === "changelist" ? (
                 treeGrouped ? (
                   dirGroups.map((g) => {
@@ -1553,7 +1660,7 @@ export function RepoWorkspace({
                             }}
                           />
                           <Icon name="folder" size={14} className="dir-icon" />
-                          <span className="dir-title">{g.dir || "根目录"}</span>
+                          <span className="dir-title">{g.dir || t("根目录")}</span>
                           <span className="count-muted">{g.files.length}</span>
                         </div>
                         {!collapsed && g.files.map((e) => renderChangeRow(e, "auto"))}
@@ -1567,36 +1674,32 @@ export function RepoWorkspace({
                 <>
                   <div className="stage-section">
                     <div className="stage-section-head">
-                      <span>已暂存（{stagedList.length}）</span>
+                      <span>{t("已暂存（{v0}）", { v0: (stagedList.length) })}</span>
                       <div className="spacer" />
                       <button
                         className="link-btn"
                         disabled={stagedList.length === 0}
                         onClick={() => void unstagePaths(stageSelPaths("staged"))}
-                      >
-                        全部取消暂存
-                      </button>
+                      >{t("全部取消暂存")}</button>
                     </div>
                     {stagedList.length === 0 ? (
-                      <div className="stage-empty">暂存区为空</div>
+                      <div className="stage-empty">{t("暂存区为空")}</div>
                     ) : (
                       stagedList.map((e) => renderChangeRow(e, "staged"))
                     )}
                   </div>
                   <div className="stage-section">
                     <div className="stage-section-head">
-                      <span>未暂存（{unstagedList.length}）</span>
+                      <span>{t("未暂存（{v0}）", { v0: (unstagedList.length) })}</span>
                       <div className="spacer" />
                       <button
                         className="link-btn"
                         disabled={unstagedList.length === 0}
                         onClick={() => void stagePaths(stageSelPaths("unstaged"))}
-                      >
-                        全部暂存
-                      </button>
+                      >{t("全部暂存")}</button>
                     </div>
                     {unstagedList.length === 0 ? (
-                      <div className="stage-empty">没有未暂存的修改</div>
+                      <div className="stage-empty">{t("没有未暂存的修改")}</div>
                     ) : (
                       unstagedList.map((e) => renderChangeRow(e, "unstaged"))
                     )}
@@ -1633,7 +1736,7 @@ export function RepoWorkspace({
               commitMode === "changelist" ? selectedChange : selectedStageItem?.path ?? null;
             const curEntry = curPath ? entries.find((e) => e.path === curPath) : null;
             if (!curEntry) {
-              return <div className="diff-empty">选择左侧文件以查看差异</div>;
+              return <div className="diff-empty">{t("选择左侧文件以查看差异")}</div>;
             }
             if (curEntry.conflict) {
               return (
@@ -1642,10 +1745,8 @@ export function RepoWorkspace({
                     <Icon name="warning" size={22} />
                   </div>
                   <p className="conflict-file-title">{curEntry.path}</p>
-                  <p className="muted small">该文件存在未解决的冲突，需选择保留哪一侧的内容</p>
-                  <button className="primary" onClick={() => setConflictFile(curEntry.path)}>
-                    打开冲突解决工具
-                  </button>
+                  <p className="muted small">{t("该文件存在未解决的冲突，需选择保留哪一侧的内容")}</p>
+                  <button className="primary" onClick={() => setConflictFile(curEntry.path)}>{t("打开冲突解决工具")}</button>
                 </div>
               );
             }
@@ -1661,12 +1762,12 @@ export function RepoWorkspace({
                   </span>
                   <span className="muted tiny">
                     {commitMode === "changelist"
-                      ? "工作区与 HEAD 对比"
+                      ? t("工作区与 HEAD 对比")
                       : isStagedView
-                        ? "已暂存（对比 HEAD）"
+                        ? t("已暂存（对比 HEAD）")
                         : curEntry.kind === "untracked"
-                          ? "未跟踪文件内容"
-                          : "未暂存（对比暂存区）"}
+                          ? t("未跟踪文件内容")
+                          : t("未暂存（对比暂存区）")}
                   </span>
                   <div className="spacer" />
                   {commitMode === "staging" ? (
@@ -1674,34 +1775,24 @@ export function RepoWorkspace({
                       <button
                         disabled={busy}
                         onClick={() => void unstagePaths([curEntry.path])}
-                      >
-                        取消暂存此文件
-                      </button>
+                      >{t("取消暂存此文件")}</button>
                     ) : (
-                      <button disabled={busy} onClick={() => void stagePaths([curEntry.path])}>
-                        暂存此文件
-                      </button>
+                      <button disabled={busy} onClick={() => void stagePaths([curEntry.path])}>{t("暂存此文件")}</button>
                     )
                   ) : (
                     <>
                       <button
                         disabled={busy || (curEntry.index === "." && curEntry.kind !== "untracked")}
                         onClick={() => void unstagePaths([curEntry.path])}
-                        title="将已暂存的改动移出暂存区（保留工作区修改）"
-                      >
-                        取消暂存
-                      </button>
-                      <button disabled={busy} onClick={() => void stagePaths([curEntry.path])}>
-                        暂存
-                      </button>
+                        title={t("将已暂存的改动移出暂存区（保留工作区修改）")}
+                      >{t("取消暂存")}</button>
+                      <button disabled={busy} onClick={() => void stagePaths([curEntry.path])}>{t("暂存")}</button>
                     </>
                   )}
-                  <button className="ghost" disabled={busy} onClick={() => discardPaths([curEntry.path])}>
-                    放弃更改
-                  </button>
+                  <button className="ghost" disabled={busy} onClick={() => discardPaths([curEntry.path])}>{t("放弃更改")}</button>
                   <button
                     className={`icon-btn ${sideBySide ? "active" : ""}`}
-                    title={sideBySide ? "切换为单栏差异" : "切换为左右双栏差异"}
+                    title={sideBySide ? t("切换为单栏差异") : t("切换为左右双栏差异")}
                     onClick={onToggleSideBySide}
                   >
                     <Icon name={sideBySide ? "unified" : "split"} size={15} />
@@ -1709,8 +1800,8 @@ export function RepoWorkspace({
                 </div>
                 {commitMode === "changelist" && (
                   <div className="hunk-tip-bar">
-                    <span>勾选差异块前的复选框可只提交部分修改（未跟踪文件按整文件提交）</span>
-                    {activeHunkKeys.size > 0 && <span className="chip blue">已勾选当前文件 {activeHunkKeys.size} 块</span>}
+                    <span>{t("勾选差异块前的复选框可只提交部分修改（未跟踪文件按整文件提交）")}</span>
+                    {activeHunkKeys.size > 0 && <span className="chip blue">{t("已勾选当前文件{v0}块", { v0: (activeHunkKeys.size) })}</span>}
                   </div>
                 )}
                 <DiffView
@@ -1724,14 +1815,14 @@ export function RepoWorkspace({
                   hunkAction={
                     commitMode === "staging"
                       ? isStagedView
-                        ? { label: "取消暂存此差异块" }
-                        : { label: "暂存此差异块" }
+                        ? { label: t("取消暂存此差异块") }
+                        : { label: t("暂存此差异块") }
                       : null
                   }
                   onHunkAction={(patch) => {
                     if (commitMode !== "staging") return;
-                    if (isStagedView) void applyHunk(patch, "index", true, "已取消暂存该差异块");
-                    else void applyHunk(patch, "index", false, "已暂存该差异块");
+                    if (isStagedView) void applyHunk(patch, "index", true, t("已取消暂存该差异块"));
+                    else void applyHunk(patch, "index", false, t("已暂存该差异块"));
                   }}
                 />
               </>
@@ -1745,328 +1836,601 @@ export function RepoWorkspace({
   // ---------------- Log view render ----------------
 
   const renderLogView = () => {
-    const refOptions = [
-      { value: "", label: "全部引用" },
-      { value: "__head__", label: `当前分支（${currentBranchName ?? "HEAD"}）` },
-      ...(branches?.locals.map((b) => ({ value: b.name, label: `本地分支：${b.name}` })) ?? []),
-      ...(branches?.remotes.map((b) => ({ value: b.name, label: `远程分支：${b.name}` })) ?? []),
-    ];
+    const wipHasConflict = (status?.entries ?? []).some((e) => e.conflict);
+    const rowH = logDensity === "compact" ? 24 : 30;
+    const effShowAuthor = showAuthorCol && logLeftW >= 468;
+    const effShowDate = showDateCol && logLeftW >= 378;
+    const gridCols = ["minmax(0, 1fr)", effShowAuthor ? "104px" : "", effShowDate ? "92px" : "", "66px"]
+      .filter(Boolean)
+      .join(" ");
+
+    const refFilterLabel = branchFilter
+      ? branchFilter === "__head__"
+        ? t("分支：{v0}", { v0: (currentBranchName ?? "HEAD") })
+        : branchFilter
+      : t("全部分支与引用");
+
+    const openLogDisplayMenu = (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      setMenu({
+        x: rect.right - 230,
+        y: rect.bottom + 4,
+        items: [
+          { label: t("显示作者列"), checked: showAuthorCol, action: () => setShowAuthorCol((v) => !v) },
+          { label: t("显示日期列"), checked: showDateCol, action: () => setShowDateCol((v) => !v) },
+          { separator: true },
+          { label: t("紧凑行高（24px）"), checked: logDensity === "compact", action: () => setLogDensity("compact") },
+          {
+            label: t("舒适行高（30px）"),
+            checked: logDensity === "comfortable",
+            action: () => setLogDensity("comfortable"),
+          },
+          { separator: true },
+          {
+            label: t("重置日志栏宽为默认"),
+            action: () => {
+              setLogLeftW(defaultLogTableW);
+              setDetailFilesW(288);
+            },
+          },
+        ],
+      });
+    };
+
+    const renderRefPill = (r: RefChip) => (
+      <span
+        key={`${r.kind}-${r.name}`}
+        className={`ref-chip ${r.kind} ${r.head ? "head" : ""}`}
+        title={r.kind === "tag" ? t("标签{v0}", { v0: (r.name) }) : t("分支{v0}", { v0: (r.name) })}
+      >
+        {r.kind === "tag" && <Icon name="tag" size={9} />}
+        {r.kind === "local" && !r.head && <Icon name="branch" size={9} />}
+        <span className="ref-chip-text">{r.name}</span>
+      </span>
+    );
+
+    const renderCommitFileRow = (f: CommitFile) => {
+      const { dir, name } = splitPath(f.path);
+      return (
+        <div
+          key={f.path}
+          className={`commit-file-row ${selectedCommitFile === f.path ? "selected" : ""}`}
+          title={t("{v0}（点击预览差异，再次点击显示全部文件差异）", { v0: (f.path) })}
+          onClick={() => setSelectedCommitFile((prev) => (prev === f.path ? null : f.path))}
+          onContextMenu={(e) =>
+            openMenu(e, [
+              { label: t("查看整个提交差异"), action: () => setSelectedCommitFile(null) },
+              { label: t("查看此文件完整历史"), action: () => setFileFilter(f.path) },
+              { separator: true },
+              { label: t("复制文件路径"), action: () => void navigator.clipboard.writeText(f.path) },
+              { label: t("在访达中显示"), action: () => void api.revealInFinder(root, f.path) },
+            ])
+          }
+        >
+          <span className={`status-badge ${statusBadgeClass(f.status)}`}>{f.status}</span>
+          <span className="change-file-name">{name}</span>
+          {dir && <span className="change-file-dir">{dir}</span>}
+        </div>
+      );
+    };
+
+    const renderCommitFilesBody = () => {
+      const files = commitDetail?.files ?? [];
+      if (files.length === 0) return <div className="empty-state tiny">{t("无文件变更")}</div>;
+      if (!commitTreeGrouped) return files.map((f) => renderCommitFileRow(f));
+      const map = new Map<string, CommitFile[]>();
+      files.forEach((f) => {
+        const { dir } = splitPath(f.path);
+        const key = dir || t("根目录");
+        const arr = map.get(key) ?? [];
+        arr.push(f);
+        map.set(key, arr);
+      });
+      return [...map.entries()].map(([dir, list]) => (
+        <div key={dir} className="commit-dir-group">
+          <div className="commit-dir-group-head" title={dir}>
+            <Icon name="folder" size={11} />
+            <span>{dir}</span>
+          </div>
+          {list.map((f) => renderCommitFileRow(f))}
+        </div>
+      ));
+    };
+
+    const selectedFileObj = selectedCommitFile
+      ? commitDetail?.files.find((f) => f.path === selectedCommitFile)
+      : undefined;
+    const selectedSplit = selectedCommitFile ? splitPath(selectedCommitFile) : null;
+    const hasAnyFilter = Boolean(filter || branchFilter || authorFilter || fileFilter);
 
     return (
-      <div className="view-body row">
-        <div className="log-left-col" style={{ width: logLeftW }}>
-          <div className="log-filter-bar">
-            <div className="search-box">
-              <Icon name="search" size={14} className="search-icon" />
-              <input
-                className="log-search-input"
-                placeholder="筛选提交说明、作者、哈希或分支（⌘F）"
-                value={filter}
-                onChange={(e) => setFilter(e.target.value)}
-              />
-              {filter && (
-                <button className="icon-btn tiny-btn" title="清除筛选" onClick={() => setFilter("")}>
-                  <Icon name="close" size={12} />
-                </button>
-              )}
-            </div>
-            <div className="log-filter-row2">
-              <select
-                className="select-input compact"
-                value={branchFilter}
-                title="按分支或引用筛选日志"
-                onChange={(e) => setBranchFilter(e.target.value)}
-              >
-                {refOptions.map((o, i) =>
-                  o.value && refOptions.slice(0, i).some((prev) => prev.value === o.value) ? null : (
-                    <option key={o.value || "__all__"} value={o.value}>
-                      {o.label}
-                    </option>
-                  )
-                )}
-              </select>
-              {branchFilter && (
-                <button className="icon-btn tiny-btn" title="清除分支筛选" onClick={() => setBranchFilter("")}>
-                  <Icon name="close" size={12} />
-                </button>
-              )}
-            </div>
-            {fileFilter && (
-              <div className="file-filter-chip">
-                <span className="file-filter-text" title={fileFilter}>
-                  文件历史：{fileFilter}
-                </span>
-                <button className="icon-btn tiny-btn" title="取消文件历史筛选" onClick={() => setFileFilter(null)}>
-                  <Icon name="close" size={12} />
-                </button>
-              </div>
+      <div className="log-view-shell">
+        {/* Unified top filter bar (Fork / GitLens / IDEA style) */}
+        <div className="log-topbar">
+          <button
+            ref={refFilterBtnRef}
+            type="button"
+            className={`filter-chip-btn ${branchFilter ? "active" : ""}`}
+            title={t("按分支或引用范围筛选日志")}
+            onClick={() => setRefFilterOpen((o) => !o)}
+          >
+            <Icon name="branch" size={13} />
+            <span className="filter-chip-label">{refFilterLabel}</span>
+            <Icon name="chevron-down" size={11} />
+          </button>
+          <LogRefFilterPopover
+            open={refFilterOpen}
+            onClose={() => setRefFilterOpen(false)}
+            anchorRef={refFilterBtnRef}
+            branchFilter={branchFilter}
+            onSelect={(v) => {
+              setBranchFilter(v);
+              setRefFilterOpen(false);
+            }}
+            branches={branches}
+            currentBranchName={currentBranchName}
+          />
+
+          <button
+            ref={authorFilterBtnRef}
+            type="button"
+            className={`filter-chip-btn ${authorFilter ? "active" : ""}`}
+            title={t("按作者筛选提交")}
+            onClick={() => setAuthorFilterOpen((o) => !o)}
+          >
+            <Icon name="user" size={13} />
+            <span className="filter-chip-label">{authorFilter || t("全部作者")}</span>
+            <Icon name="chevron-down" size={11} />
+          </button>
+          <LogAuthorFilterPopover
+            open={authorFilterOpen}
+            onClose={() => setAuthorFilterOpen(false)}
+            anchorRef={authorFilterBtnRef}
+            authorFilter={authorFilter}
+            onSelect={(name) => {
+              setAuthorFilter(name);
+              setAuthorFilterOpen(false);
+            }}
+            authors={uniqueAuthors}
+          />
+
+          <div className="search-box log-topbar-search">
+            <Icon name="search" size={13} className="search-icon" />
+            <input
+              className="log-search-input"
+              placeholder={t("搜索提交说明、作者、哈希或分支（⌘F）")}
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+            {filter && (
+              <button className="icon-btn tiny-btn" type="button" title={t("清除搜索")} onClick={() => setFilter("")}>
+                <Icon name="close" size={12} />
+              </button>
             )}
           </div>
 
-          <div className="log-list">
-            {logLoading && !logData ? (
-              <div className="empty-state small">正在加载提交日志…</div>
-            ) : filteredCommits.length === 0 ? (
-              <div className="empty-state small">{filter || branchFilter || fileFilter ? "没有匹配筛选条件的提交" : "暂无提交"}</div>
+          {fileFilter && (
+            <div className="file-filter-chip topbar-file-chip">
+              <span className="file-filter-text" title={fileFilter}>{t("文件：{v0}", { v0: (fileFilter) })}</span>
+              <button className="icon-btn tiny-btn" type="button" title={t("取消文件历史筛选")} onClick={() => setFileFilter(null)}>
+                <Icon name="close" size={12} />
+              </button>
+            </div>
+          )}
+
+          {hasAnyFilter && (
+            <button
+              type="button"
+              className="link-btn clear-filters-btn"
+              onClick={() => {
+                setFilter("");
+                setBranchFilter("");
+                setAuthorFilter("");
+                setFileFilter(null);
+              }}
+            >{t("清除筛选")}</button>
+          )}
+
+          <div className="spacer" />
+          <span className="log-count-hint">{t("{v0}条提交", { v0: (filteredCommits.length) })}</span>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t("显示选项（列与行高）")}
+            onClick={openLogDisplayMenu}
+          >
+            <Icon name="columns" size={15} />
+          </button>
+          <button type="button" className="icon-btn" title={t("刷新日志 (⌘R)")} onClick={refreshAll}>
+            <Icon name="refresh" size={14} />
+          </button>
+        </div>
+
+        {/* Three resizable panes: Commit Table | Commit Inspector | Diff Preview */}
+        <div className="log-three-col">
+          <div className="log-pane-table" style={{ width: logLeftW }}>
+            <div className="log-table-head" style={{ gridTemplateColumns: gridCols }}>
+              <span className="lth-main">{t("提交说明")}</span>
+              {effShowAuthor && <span className="lth-author">{t("作者")}</span>}
+              {effShowDate && <span className="lth-date">{t("日期")}</span>}
+              <span className="lth-hash">{t("哈希")}</span>
+            </div>
+
+            <div className="log-list log-table-list">
+              {!branchFilter && !fileFilter && !filter && !authorFilter && (status?.entries.length ?? 0) > 0 && (
+                <div
+                  className="log-wip-row"
+                  style={{ height: rowH, gridTemplateColumns: gridCols }}
+                  title={t("存在未提交更改，点击前往提交视图处理")}
+                  onClick={() => setView("commit")}
+                >
+                  <div className="ltc-main">
+                    <span className="wip-graph-spacer" />
+                    <span className={`ref-chip wip ${wipHasConflict ? "danger" : ""}`}>
+                      {wipHasConflict ? t("冲突处理中") : t("未提交更改")}
+                    </span>
+                    <span className="log-subject muted">{t("{v0}个文件待提交", { v0: (status?.entries.length ?? 0) })}</span>
+                  </div>
+                  {effShowAuthor && <div className="ltc-author">—</div>}
+                  {effShowDate && <div className="ltc-date">—</div>}
+                  <div className="ltc-hash">—</div>
+                </div>
+              )}
+
+              {logLoading && !logData ? (
+                <div className="empty-state small">{t("正在加载提交日志…")}</div>
+              ) : filteredCommits.length === 0 ? (
+                <div className="empty-state small">{hasAnyFilter ? t("没有匹配筛选条件的提交") : t("暂无提交")}</div>
+              ) : (
+                filteredCommits.map((c) => {
+                  const gRow = graphByOid.get(c.oid);
+                  const selected = c.oid === selectedOid;
+                  const isHeadCommit = c.refs.some((r) => r.head && r.kind === "local");
+                  const sortedRefs = sortRefsForRow(c.refs);
+                  const shownRefs = sortedRefs.slice(0, 2);
+                  const extraRefs = sortedRefs.length - shownRefs.length;
+                  const checkoutableBranch = c.refs.find((r) => r.kind === "local" && r.name !== currentBranchName)?.name;
+                  const ctxItems: MenuItem[] = [
+                    ...(checkoutableBranch
+                      ? [{ label: t("检出分支{v0}", { v0: (checkoutableBranch) }), action: () => doCheckout(checkoutableBranch) }, { separator: true }]
+                      : []),
+                    { label: t("基于此提交新建分支…"), action: () => doCreateBranch(c.oid, c.short) },
+                    { label: t("在此提交创建标签…"), action: () => doCreateTag(c.oid) },
+                    { separator: true },
+                    {
+                      label: t("拣选此提交到当前分支"),
+                      disabled: mergeBlocked,
+                      action: () =>
+                        void runOp(t("拣选提交"), () => api.cherryPick(root, c.oid), t("已拣选提交{v0}", { v0: (c.short) })),
+                    },
+                    {
+                      label: t("还原此提交（生成反向提交）"),
+                      disabled: mergeBlocked,
+                      action: () =>
+                        void runOp(t("还原提交"), () => api.revertCommit(root, c.oid), t("已还原提交{v0}", { v0: (c.short) })),
+                    },
+                    { separator: true },
+                    { label: t("按作者筛选：{v0}", { v0: (c.author) }), action: () => setAuthorFilter(c.author) },
+                    { label: t("复制提交哈希"), shortcut: c.short, action: () => void navigator.clipboard.writeText(c.oid) },
+                    { label: t("复制提交说明"), action: () => void navigator.clipboard.writeText(c.subject) },
+                    { separator: true },
+                    { label: t("软重置到此提交（保留暂存区与工作区）"), action: () => doReset(c.oid, "soft") },
+                    { label: t("混合重置到此提交（清空暂存区）"), action: () => doReset(c.oid, "mixed") },
+                    { label: t("硬重置到此提交（丢弃未提交更改）"), danger: true, action: () => doReset(c.oid, "hard") },
+                  ];
+                  return (
+                    <div
+                      key={c.oid}
+                      data-oid={c.oid}
+                      className={`log-row log-table-row ${selected ? "selected" : ""}`}
+                      style={{ height: rowH, gridTemplateColumns: gridCols }}
+                      onClick={() => selectCommit(c.oid)}
+                      onContextMenu={(e) => openMenu(e, ctxItems)}
+                    >
+                      <div className="ltc-main">
+                        {gRow ? (
+                          <div className="graph-cell-wrap" style={{ flexShrink: 0 }}>
+                            <GraphCell
+                              row={gRow}
+                              maxLane={logData?.maxLane ?? 0}
+                              selected={selected}
+                              height={rowH}
+                              isHead={isHeadCommit}
+                            />
+                          </div>
+                        ) : (
+                          <div className="graph-placeholder" style={{ width: 24, height: rowH, flexShrink: 0 }} />
+                        )}
+                        {shownRefs.length > 0 && (
+                          <div className="ltc-refs" title={sortedRefs.map((r) => r.name).join(", ")}>
+                            {shownRefs.map((r) => renderRefPill(r))}
+                            {extraRefs > 0 && <span className="ref-chip more">+{extraRefs}</span>}
+                          </div>
+                        )}
+                        <span className="log-subject" title={c.subject}>
+                          {c.subject}
+                        </span>
+                      </div>
+                      {effShowAuthor && (
+                        <div className="ltc-author" title={`${c.author} <${c.email}>`}>
+                          {c.author}
+                        </div>
+                      )}
+                      {effShowDate && (
+                        <div className="ltc-date" title={fullTime(c.time)}>
+                          {formatLogDate(c.time)}
+                        </div>
+                      )}
+                      <div className="ltc-hash" title={c.oid}>
+                        {c.short}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              {logData?.hasMore && !filter && !authorFilter && (
+                <div className="load-more-row">
+                  <button type="button" onClick={() => setLogLimit((l) => l + 300)}>{t("加载更多提交")}</button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <Splitter
+            size={logLeftW}
+            onChange={setLogLeftW}
+            min={360}
+            max={() => Math.max(420, window.innerWidth - detailFilesW - 360)}
+            defaultSize={defaultLogTableW}
+          />
+
+          <div className="log-pane-inspector" style={{ width: detailFilesW }}>
+            {!commitDetail || commitDetail.oid !== selectedOid ? (
+              <div className="diff-empty">{selectedOid ? t("正在读取提交详情…") : t("选择左侧提交以查看详情")}</div>
             ) : (
-              filteredCommits.map((c, i) => {
-                const row = logData?.graph[i];
-                const selected = c.oid === selectedOid;
-                return (
-                  <div
-                    key={c.oid}
-                    data-oid={c.oid}
-                    className={`log-row ${selected ? "selected" : ""}`}
-                    style={{ height: GRAPH_ROW_H }}
-                    onClick={() => {
-                      setSelectedOid(c.oid);
-                      setSelectedCommitFile(null);
-                    }}
-                    onContextMenu={(e) =>
-                      openMenu(e, [
-                        { label: "复制提交哈希", shortcut: c.short, action: () => void navigator.clipboard.writeText(c.oid) },
-                        { separator: true },
-                        { label: "基于此提交新建分支…", action: () => doCreateBranch(c.oid, c.short) },
-                        { label: "在此提交创建标签…", action: () => doCreateTag(c.oid) },
-                        { separator: true },
-                        {
-                          label: "拣选此提交到当前分支",
-                          action: () =>
-                            void runOp("拣选提交", () => api.cherryPick(root, c.oid), `已拣选提交 ${c.short}`),
-                        },
-                        {
-                          label: "还原此提交（生成反向提交）",
-                          action: () =>
-                            void runOp("还原提交", () => api.revertCommit(root, c.oid), `已还原提交 ${c.short}`),
-                        },
-                        { separator: true },
-                        { label: "软重置到此提交（保留暂存区与工作区）", action: () => doReset(c.oid, "soft") },
-                        { label: "混合重置到此提交（清空暂存区）", action: () => doReset(c.oid, "mixed") },
-                        { label: "硬重置到此提交（丢弃未提交更改）", danger: true, action: () => doReset(c.oid, "hard") },
-                      ])
-                    }
-                  >
-                    {row ? (
-                      <div className="graph-cell-wrap" style={{ flexShrink: 0 }}>
-                        <GraphCell row={row} maxLane={logData?.maxLane ?? 0} selected={selected} />
+              <>
+                <div className="insp-head">
+                  <div className="insp-nav-bar">
+                    <button
+                      type="button"
+                      className="icon-btn tiny-btn"
+                      title={t("返回上一个查看的提交")}
+                      disabled={navHistRef.current.pos <= 0}
+                      onClick={navBackCommit}
+                    >
+                      <Icon name="arrow-left" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn tiny-btn"
+                      title={t("前进到下一个查看的提交")}
+                      disabled={navHistRef.current.pos < 0 || navHistRef.current.pos >= navHistRef.current.items.length - 1}
+                      onClick={navForwardCommit}
+                    >
+                      <Icon name="arrow-right" size={13} />
+                    </button>
+                    <div className="spacer" />
+                    <button
+                      type="button"
+                      className="icon-btn tiny-btn"
+                      title={t("更多提交操作")}
+                      onClick={(e) => {
+                        const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                        setMenu({
+                          x: rect.right - 240,
+                          y: rect.bottom + 4,
+                          items: [
+                            { label: t("基于此提交新建分支…"), action: () => doCreateBranch(commitDetail.oid, commitDetail.short) },
+                            { label: t("在此提交创建标签…"), action: () => doCreateTag(commitDetail.oid) },
+                            {
+                              label: t("按作者筛选提交"),
+                              action: () => setAuthorFilter(commitDetail.author),
+                            },
+                            { separator: true },
+                            { label: t("软重置到此提交"), action: () => doReset(commitDetail.oid, "soft") },
+                            { label: t("混合重置到此提交"), action: () => doReset(commitDetail.oid, "mixed") },
+                            { label: t("硬重置到此提交"), danger: true, action: () => doReset(commitDetail.oid, "hard") },
+                          ],
+                        });
+                      }}
+                    >
+                      <Icon name="more" size={14} />
+                    </button>
+                  </div>
+
+                  <div className="insp-subject">{commitDetail.subject}</div>
+
+                  {commitDetail.refs.length > 0 && (
+                    <div className="insp-refs">{sortRefsForRow(commitDetail.refs).map((r) => renderRefPill(r))}</div>
+                  )}
+
+                  <div className="insp-author-row">
+                    <div className={`author-avatar ${authorAvatarClass(commitDetail.author)}`}>
+                      {authorInitials(commitDetail.author)}
+                    </div>
+                    <div className="insp-author-text">
+                      <div className="insp-author-name" title={`${commitDetail.author} <${commitDetail.email}>`}>
+                        {commitDetail.author}
                       </div>
-                    ) : (
-                      <div className="graph-placeholder" />
-                    )}
-                    <div className="log-row-main">
-                      <div className="log-row-top">
-                        {c.refs.map((r) => (
-                          <span
-                            key={`${r.kind}-${r.name}`}
-                            className={`ref-chip ${r.kind} ${r.head ? "head" : ""}`}
-                            title={r.name}
-                          >
-                            {r.kind === "tag" ? <Icon name="tag" size={10} /> : null}
-                            {r.name}
-                          </span>
-                        ))}
-                        <span className="log-subject">{c.subject}</span>
-                      </div>
-                      <div className="log-row-meta">
-                        <span className="commit-hash">{c.short}</span>
-                        <span className="meta-sep">·</span>
-                        <span>{c.author}</span>
-                        <span className="meta-sep">·</span>
-                        <span title={fullTime(c.time)}>{timeAgo(c.time)}</span>
+                      <div className="insp-author-email" title={commitDetail.email}>
+                        {commitDetail.email}
                       </div>
                     </div>
                   </div>
-                );
-              })
-            )}
-            {logData?.hasMore && !filter && (
-              <div className="load-more-row">
-                <button onClick={() => setLogLimit((l) => l + 300)}>加载更多提交</button>
-              </div>
-            )}
-          </div>
-        </div>
 
-        <Splitter
-          size={logLeftW}
-          onChange={setLogLeftW}
-          min={250}
-          max={() => Math.max(340, window.innerWidth - 520)}
-          defaultSize={390}
-        />
+                  <div className="insp-meta-rows">
+                    <div className="insp-meta-row">
+                      <span className="insp-meta-label">{t("提交时间")}</span>
+                      <span className="insp-meta-val">{fullTime(commitDetail.time)}</span>
+                    </div>
+                    <div className="insp-meta-row">
+                      <span className="insp-meta-label">{t("提交哈希")}</span>
+                      <span className="mono hash-inline" title={commitDetail.oid}>
+                        {commitDetail.short}
+                        <button
+                          type="button"
+                          className="icon-btn inline-icon"
+                          title={t("复制完整哈希（{v0}）", { v0: (commitDetail.oid) })}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(commitDetail.oid);
+                            showToast(t("已复制提交哈希"), "info");
+                          }}
+                        >
+                          <Icon name="copy" size={12} />
+                        </button>
+                      </span>
+                    </div>
+                    <div className="insp-meta-row">
+                      <span className="insp-meta-label">{t("父提交")}</span>
+                      <span className="insp-parents">
+                        {commitDetail.parents.length === 0
+                          ? t("（初始提交）")
+                          : commitDetail.parents.map((p, idx) => (
+                              <button
+                                key={p}
+                                type="button"
+                                className="link-btn mono parent-link"
+                                title={t("跳转到父提交 #{v0}（{v1}）", { v0: (idx + 1), v1: (p.slice(0, 8)) })}
+                                onClick={() => selectCommit(p)}
+                              >
+                                {p.slice(0, 8)}
+                              </button>
+                            ))}
+                      </span>
+                    </div>
+                  </div>
 
-        <div className="log-right-col">
-          {!commitDetail || commitDetail.oid !== selectedOid ? (
-            <div className="diff-empty">选择左侧提交以查看详情</div>
-          ) : (
-            <div className={`commit-detail-layout ${logLayout ? "vertical" : "horizontal"}`}>
-              <div
-                className="commit-detail-files"
-                style={logLayout ? { height: detailFilesH } : { width: detailFilesW }}
-              >
-                <div className="detail-summary">
-                  <div className="detail-subject">{commitDetail.subject}</div>
-                  {commitDetail.body && <pre className="detail-body">{commitDetail.body}</pre>}
-                  <div className="kv-row">
-                    <span className="kv-label">提交者</span>
-                    <span>
-                      {commitDetail.author}（{commitDetail.email}）
-                    </span>
-                  </div>
-                  <div className="kv-row">
-                    <span className="kv-label">提交时间</span>
-                    <span>{fullTime(commitDetail.time)}</span>
-                  </div>
-                  <div className="kv-row">
-                    <span className="kv-label">提交哈希</span>
-                    <span className="mono hash-inline" title={commitDetail.oid}>
-                      {commitDetail.short}
-                      <button
-                        className="icon-btn inline-icon"
-                        title={`复制完整哈希（${commitDetail.oid}）`}
-                        onClick={() => {
-                          void navigator.clipboard.writeText(commitDetail.oid);
-                          showToast("已复制提交哈希", "info");
-                        }}
-                      >
-                        <Icon name="copy" size={13} />
-                      </button>
-                    </span>
-                  </div>
-                  <div className="kv-row">
-                    <span className="kv-label">父提交</span>
-                    <span>
-                      {commitDetail.parents.length === 0
-                        ? "（初始提交）"
-                        : commitDetail.parents.map((p, idx) => (
-                            <button
-                              key={p}
-                              className="link-btn mono"
-                              title={`查看与父提交 #${idx + 1} 的差异`}
-                              onClick={() => {
-                                setDetailParent(p);
-                                setSelectedCommitFile(null);
-                              }}
-                            >
-                              {p.slice(0, 8)}
-                              {commitDetail.parents.length > 1 ? ` (#${idx + 1})` : ""}
-                            </button>
-                          ))}
-                    </span>
-                  </div>
                   {commitDetail.parents.length > 1 && (
                     <div className="merge-parent-bar">
-                      <span className="muted tiny">合并提交对比基准：</span>
+                      <span className="muted tiny">{t("对比基准")}</span>
                       {commitDetail.parents.map((p, i) => (
                         <button
                           key={p}
+                          type="button"
                           className={`chip-btn ${(detailParent ?? commitDetail.parents[0]) === p ? "active" : ""}`}
                           onClick={() => setDetailParent(p)}
                         >
-                          父提交 #{i + 1}（{p.slice(0, 7)}）
+                          {t("父 #{v0}", { v0: (i + 1) })}
                         </button>
                       ))}
                     </div>
                   )}
-                  <div className="detail-actions">
-                    <button onClick={() => doCreateBranch(commitDetail.oid, commitDetail.short)}>新建分支</button>
-                    <button onClick={() => doCreateTag(commitDetail.oid)}>创建标签</button>
-                    <button
-                      disabled={mergeBlocked || busy}
-                      onClick={() =>
-                        void runOp("拣选提交", () => api.cherryPick(root, commitDetail.oid), `已拣选 ${commitDetail.short}`)
-                      }
-                    >
-                      拣选
+
+                  {commitDetail.body && (
+                    <div className="insp-body-wrap">
+                      <pre className={`insp-body ${bodyExpanded ? "expanded" : ""}`}>{commitDetail.body}</pre>
+                      {commitDetail.body.length > 80 && (
+                        <button type="button" className="link-btn insp-body-toggle" onClick={() => setBodyExpanded((v) => !v)}>
+                          {bodyExpanded ? t("收起") : t("展开完整正文")}
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="insp-actions">
+                    <button type="button" title={t("基于此提交新建分支")} onClick={() => doCreateBranch(commitDetail.oid, commitDetail.short)}>
+                      <Icon name="branch" size={12} />
+                      <span>{t("分支")}</span>
+                    </button>
+                    <button type="button" title={t("在此提交创建标签")} onClick={() => doCreateTag(commitDetail.oid)}>
+                      <Icon name="tag" size={12} />
+                      <span>{t("标签")}</span>
                     </button>
                     <button
+                      type="button"
                       disabled={mergeBlocked || busy}
+                      title={t("将提交拣选到当前分支")}
                       onClick={() =>
-                        void runOp("还原提交", () => api.revertCommit(root, commitDetail.oid), `已还原 ${commitDetail.short}`)
+                        void runOp(t("拣选提交"), () => api.cherryPick(root, commitDetail.oid), t("已拣选{v0}", { v0: (commitDetail.short) }))
                       }
                     >
-                      还原
+                      <span>{t("拣选")}</span>
                     </button>
-                    <button onClick={() => openResetModeForm(commitDetail.oid)}>重置…</button>
+                    <button
+                      type="button"
+                      disabled={mergeBlocked || busy}
+                      title={t("生成反向提交以还原此提交")}
+                      onClick={() =>
+                        void runOp(t("还原提交"), () => api.revertCommit(root, commitDetail.oid), t("已还原{v0}", { v0: (commitDetail.short) }))
+                      }
+                    >
+                      <span>{t("还原")}</span>
+                    </button>
+                    <button type="button" title={t("重置当前分支到此提交")} onClick={() => openResetModeForm(commitDetail.oid)}>
+                      <span>{t("重置…")}</span>
+                    </button>
                   </div>
                 </div>
-                <div className="commit-files-head">
-                  <span>变更文件（{commitDetail.files.length}）</span>
-                </div>
-                <div className="commit-files-list">
-                  {commitDetail.files.length === 0 ? (
-                    <div className="empty-state tiny">无文件变更</div>
-                  ) : (
-                    commitDetail.files.map((f) => {
-                      const { dir, name } = splitPath(f.path);
-                      return (
-                        <div
-                          key={f.path}
-                          className={`commit-file-row ${selectedCommitFile === f.path ? "selected" : ""}`}
-                          title={f.path}
-                          onClick={() => setSelectedCommitFile(f.path)}
-                          onContextMenu={(e) =>
-                            openMenu(e, [
-                              { label: "查看整个提交差异", action: () => setSelectedCommitFile(null) },
-                              {
-                                label: "查看此文件完整历史",
-                                action: () => setFileFilter(f.path),
-                              },
-                              { separator: true },
-                              { label: "复制文件路径", action: () => void navigator.clipboard.writeText(f.path) },
-                              { label: "在访达中显示", action: () => void api.revealInFinder(root, f.path) },
-                            ])
-                          }
-                        >
-                          <span className={`status-badge ${statusBadgeClass(f.status)}`}>{f.status}</span>
-                          <span className="change-file-name">{name}</span>
-                          {dir && <span className="change-file-dir">{dir}</span>}
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              </div>
-              <Splitter
-                orientation={logLayout ? "horizontal" : "vertical"}
-                size={logLayout ? detailFilesH : detailFilesW}
-                onChange={logLayout ? setDetailFilesH : setDetailFilesW}
-                min={logLayout ? 120 : 210}
-                max={() =>
-                  logLayout
-                    ? Math.max(160, window.innerHeight - 340)
-                    : Math.max(230, Math.min(window.innerWidth - logLeftW - 320, 900))
-                }
-                defaultSize={logLayout ? 220 : 310}
-              />
-              <div className="commit-detail-diff">
-                <div className="diff-toolbar">
-                  <span className="diff-file-path">{selectedCommitFile ?? "全部文件差异"}</span>
-                  {selectedCommitFile && (
-                    <button className="link-btn" onClick={() => setSelectedCommitFile(null)}>
-                      查看全部文件
-                    </button>
-                  )}
+
+                <div className="commit-files-head insp-files-head">
+                  <span>{t("变更文件")}</span>
+                  <span className="count-chip">{commitDetail.files.length}</span>
                   <div className="spacer" />
                   <button
-                    className="icon-btn"
-                    title={logLayout ? "文件列表与差异改为左右排列" : "文件列表与差异改为上下排列"}
-                    onClick={() => setLogLayout(logLayout ? 0 : 1)}
-                  >
-                    <Icon name={logLayout ? "layout-v" : "layout-h"} size={15} />
-                  </button>
+                    type="button"
+                    className={`chip-btn all-files-btn ${selectedCommitFile === null ? "active" : ""}`}
+                    title={t("显示该提交全部文件合并差异")}
+                    onClick={() => setSelectedCommitFile(null)}
+                  >{t("全部")}</button>
                   <button
-                    className={`icon-btn ${sideBySide ? "active" : ""}`}
-                    title={sideBySide ? "切换为单栏差异" : "切换为左右双栏差异"}
-                    onClick={onToggleSideBySide}
+                    type="button"
+                    className={`icon-btn tiny-btn ${commitTreeGrouped ? "active" : ""}`}
+                    title={commitTreeGrouped ? t("切换为平铺文件列表") : t("按目录分组显示文件")}
+                    onClick={() => setCommitTreeGrouped((v) => !v)}
                   >
-                    <Icon name={sideBySide ? "unified" : "split"} size={15} />
+                    <Icon name={commitTreeGrouped ? "flat" : "tree"} size={13} />
                   </button>
                 </div>
-                <DiffView diff={commitDiff} loading={diffLoading && !commitDiff} sideBySide={sideBySide} />
-              </div>
+
+                <div className="commit-files-list insp-files-list">{renderCommitFilesBody()}</div>
+              </>
+            )}
+          </div>
+
+          <Splitter
+            size={detailFilesW}
+            onChange={setDetailFilesW}
+            min={220}
+            max={() => Math.max(240, Math.min(900, window.innerWidth - logLeftW - 360))}
+            defaultSize={288}
+          />
+
+          <div className="log-pane-diff">
+            <div className="diff-toolbar log-diff-toolbar">
+              {selectedFileObj && (
+                <span className={`status-badge ${statusBadgeClass(selectedFileObj.status)}`}>{selectedFileObj.status}</span>
+              )}
+              {selectedSplit ? (
+                <span className="log-diff-path" title={selectedCommitFile ?? ""}>
+                  {selectedSplit.dir && <span className="log-diff-dir">{selectedSplit.dir}</span>}
+                  <span className="log-diff-name">{selectedSplit.name}</span>
+                </span>
+              ) : (
+                <span className="diff-file-path">{t("全部文件差异")}</span>
+              )}
+              {commitDiffStats && (
+                <span className="diff-stats" title={t("新增 / 删除行数")}>
+                  <span className="diff-stat-add">+{commitDiffStats.add}</span>
+                  <span className="diff-stat-del">−{commitDiffStats.del}</span>
+                </span>
+              )}
+              {selectedCommitFile && (
+                <button type="button" className="link-btn diff-all-link" onClick={() => setSelectedCommitFile(null)}>{t("查看全部")}</button>
+              )}
+              <div className="spacer" />
+              <button
+                type="button"
+                className={`icon-btn ${sideBySide ? "active" : ""}`}
+                title={sideBySide ? t("切换为单栏差异") : t("切换为左右双栏差异")}
+                onClick={onToggleSideBySide}
+              >
+                <Icon name={sideBySide ? "unified" : "split"} size={15} />
+              </button>
             </div>
-          )}
+            <DiffView diff={commitDiff} loading={diffLoading && !commitDiff} sideBySide={sideBySide} />
+          </div>
         </div>
       </div>
     );
@@ -2080,53 +2444,53 @@ export function RepoWorkspace({
       b.kind === "local"
         ? [
             {
-              label: "检出此分支",
+              label: t("检出此分支"),
               disabled: b.current || Boolean(b.worktreePath),
               action: () => doCheckout(b.name),
             },
             ...(b.worktreePath
               ? [
                   {
-                    label: "打开此分支所在的工作树",
+                    label: t("打开此分支所在的工作树"),
                     action: () => onOpenInCurrentWindow(b.worktreePath!),
                   },
                 ]
               : []),
-            { label: "在日志中查看此分支", action: () => { setBranchFilter(b.name); setView("log"); } },
+            { label: t("在日志中查看此分支"), action: () => { setBranchFilter(b.name); setView("log"); } },
             { separator: true },
-            { label: "合并到当前分支", disabled: b.current || mergeBlocked, action: () => doMerge(b.name) },
-            { label: "当前分支变基到此分支", disabled: b.current || mergeBlocked, action: () => doRebase(b.name) },
-            { label: "在此分支上新建分支…", action: () => doCreateBranch(b.name, b.name) },
+            { label: t("合并到当前分支"), disabled: b.current || mergeBlocked, action: () => doMerge(b.name) },
+            { label: t("当前分支变基到此分支"), disabled: b.current || mergeBlocked, action: () => doRebase(b.name) },
+            { label: t("在此分支上新建分支…"), action: () => doCreateBranch(b.name, b.name) },
             {
-              label: "在此分支上新建工作树…",
+              label: t("在此分支上新建工作树…"),
               action: () => openWorktreeForm({ mode: "new", branch: `${b.name}-wt`, start: b.name }),
             },
             { separator: true },
-            { label: "重命名分支…", action: () => doRenameBranch(b) },
-            { label: "删除分支…", danger: true, disabled: b.current, action: () => doDeleteBranch(b.name) },
+            { label: t("重命名分支…"), action: () => doRenameBranch(b) },
+            { label: t("删除分支…"), danger: true, disabled: b.current, action: () => doDeleteBranch(b.name) },
             { separator: true },
-            { label: "复制分支名", action: () => void navigator.clipboard.writeText(b.name) },
+            { label: t("复制分支名"), action: () => void navigator.clipboard.writeText(b.name) },
           ]
         : b.kind === "remote"
           ? [
-              { label: "检出为本地分支", action: () => checkoutRemoteBranch(b) },
-              { label: "合并到当前分支", disabled: mergeBlocked, action: () => doMerge(b.name) },
-              { label: "在此远程分支上新建工作树…", action: () => openWorktreeForm({ mode: "new", start: b.name, branch: b.name.split("/").slice(1).join("/") || b.name }) },
-              { label: "在日志中查看此分支", action: () => { setBranchFilter(b.name); setView("log"); } },
-              { label: "复制远程分支名", action: () => void navigator.clipboard.writeText(b.name) },
+              { label: t("检出为本地分支"), action: () => checkoutRemoteBranch(b) },
+              { label: t("合并到当前分支"), disabled: mergeBlocked, action: () => doMerge(b.name) },
+              { label: t("在此远程分支上新建工作树…"), action: () => openWorktreeForm({ mode: "new", start: b.name, branch: b.name.split("/").slice(1).join("/") || b.name }) },
+              { label: t("在日志中查看此分支"), action: () => { setBranchFilter(b.name); setView("log"); } },
+              { label: t("复制远程分支名"), action: () => void navigator.clipboard.writeText(b.name) },
             ]
           : [
-              { label: "在此标签上新建分支…", action: () => doCreateBranch(b.name, b.name) },
-              { label: "在此标签上新建工作树…", action: () => openWorktreeForm({ mode: "detach", start: b.name }) },
-              { label: "在日志中查看此标签", action: () => { setBranchFilter(b.name); setView("log"); } },
+              { label: t("在此标签上新建分支…"), action: () => doCreateBranch(b.name, b.name) },
+              { label: t("在此标签上新建工作树…"), action: () => openWorktreeForm({ mode: "detach", start: b.name }) },
+              { label: t("在日志中查看此标签"), action: () => { setBranchFilter(b.name); setView("log"); } },
               { separator: true },
-              { label: "删除本地标签…", danger: true, action: () => {
+              { label: t("删除本地标签…"), danger: true, action: () => {
                 setConfirm({
-                  title: "删除标签",
-                  message: `确定删除本地标签 ${b.name} 吗？远程同名标签不会被删除。`,
-                  confirmLabel: "删除标签",
+                  title: t("删除标签"),
+                  message: t("确定删除本地标签{v0}吗？远程同名标签不会被删除。", { v0: (b.name) }),
+                  confirmLabel: t("删除标签"),
                   danger: true,
-                  onConfirm: () => void runOp("删除标签", () => api.deleteTag(root, b.name), `已删除标签 ${b.name}`),
+                  onConfirm: () => void runOp(t("删除标签"), () => api.deleteTag(root, b.name), t("已删除标签{v0}", { v0: (b.name) })),
                 });
               } },
             ];
@@ -2136,7 +2500,7 @@ export function RepoWorkspace({
         key={b.fullRef}
         data-bref={b.fullRef}
         className={`branch-list-item ${selected ? "selected" : ""} ${b.current ? "is-current" : ""}`}
-        title={b.worktreePath ? `已在工作树检出：${b.worktreePath}` : b.name}
+        title={b.worktreePath ? t("已在工作树检出：{v0}", { v0: (b.worktreePath) }) : b.name}
         onClick={() => setSelectedBranchKey(b.fullRef)}
         onDoubleClick={() => {
           if (b.kind === "local" && !b.current && !b.worktreePath) doCheckout(b.name);
@@ -2151,9 +2515,7 @@ export function RepoWorkspace({
         />
         <span className="branch-item-name">{b.name}</span>
         {b.current && (
-          <span className="current-tag">
-            当前
-            {(status?.ahead ?? 0) > 0 || (status?.behind ?? 0) > 0 ? (
+          <span className="current-tag">{t("当前")}{(status?.ahead ?? 0) > 0 || (status?.behind ?? 0) > 0 ? (
               <span className="ahead-behind">
                 {status?.ahead ? `↑${status.ahead}` : ""}
                 {status?.behind ? ` ↓${status.behind}` : ""}
@@ -2161,7 +2523,7 @@ export function RepoWorkspace({
             ) : null}
           </span>
         )}
-        {b.worktreePath && <span className="wt-tag" title={`工作树：${b.worktreePath}`}>工作树</span>}
+        {b.worktreePath && <span className="wt-tag" title={t("工作树：{v0}", { v0: (b.worktreePath) })}>{t("工作树")}</span>}
       </div>
     );
   };
@@ -2172,43 +2534,42 @@ export function RepoWorkspace({
       <div className="view-body row">
         <div className="list-col" style={{ width: branchesLeftW }}>
           <div className="panel-header">
-            <span className="panel-title">分支与标签</span>
+            <span className="panel-title">{t("分支与标签")}</span>
             <button
               className="small-btn"
               onClick={() => doCreateBranch(null, "")}
-              title="基于当前 HEAD 新建分支"
+              title={t("基于当前 HEAD 新建分支")}
             >
-              <Icon name="plus" size={13} /> 新建
-            </button>
+              <Icon name="plus" size={13} />{t("新建")}</button>
           </div>
           <div className="list-search-wrap">
             <div className="search-box">
               <Icon name="search" size={13} className="search-icon" />
               <input
                 className="branch-search-input"
-                placeholder="筛选分支或标签…"
+                placeholder={t("筛选分支或标签…")}
                 value={branchSearch}
                 onChange={(e) => setBranchSearch(e.target.value)}
               />
             </div>
           </div>
           <div className="branch-list-scroll">
-            <div className="list-group-title">本地分支（{allFilteredBranches.locals.length}）</div>
+            <div className="list-group-title">{t("本地分支（{v0}）", { v0: (allFilteredBranches.locals.length) })}</div>
             {allFilteredBranches.locals.map(renderBranchRow)}
-            <div className="list-group-title">远程分支（{allFilteredBranches.remotes.length}）</div>
+            <div className="list-group-title">{t("远程分支（{v0}）", { v0: (allFilteredBranches.remotes.length) })}</div>
             {allFilteredBranches.remotes.length === 0 ? (
-              <div className="list-empty">暂无远程分支</div>
+              <div className="list-empty">{t("暂无远程分支")}</div>
             ) : (
               allFilteredBranches.remotes.map(renderBranchRow)
             )}
             {allFilteredBranches.tags.length > 0 && (
               <>
-                <div className="list-group-title">标签（{allFilteredBranches.tags.length}）</div>
+                <div className="list-group-title">{t("标签（{v0}）", { v0: (allFilteredBranches.tags.length) })}</div>
                 {allFilteredBranches.tags.map(renderBranchRow)}
               </>
             )}
           </div>
-          <div className="list-foot-hint">双击检出分支 · 右键查看更多操作</div>
+          <div className="list-foot-hint">{t("双击检出分支 · 右键查看更多操作")}</div>
         </div>
 
         <Splitter
@@ -2221,30 +2582,30 @@ export function RepoWorkspace({
 
         <div className="detail-pane">
           {!selectedBranch ? (
-            <div className="diff-empty">选择左侧分支查看详情与操作</div>
+            <div className="diff-empty">{t("选择左侧分支查看详情与操作")}</div>
           ) : (
             <div className="branch-detail-card">
               <div className="branch-detail-head">
                 <Icon name={selectedBranch.kind === "tag" ? "tag" : "branch"} size={20} className="accent-icon" />
                 <h3 className="branch-detail-name">{selectedBranch.name}</h3>
                 <span className="chip">
-                  {selectedBranch.kind === "local" ? "本地分支" : selectedBranch.kind === "remote" ? "远程分支" : "标签"}
+                  {selectedBranch.kind === "local" ? t("本地分支") : selectedBranch.kind === "remote" ? t("远程分支") : t("标签")}
                 </span>
-                {selectedBranch.current && <span className="chip blue">当前分支</span>}
+                {selectedBranch.current && <span className="chip blue">{t("当前分支")}</span>}
               </div>
 
               {selectedBranch.worktreePath && (
                 <div className="info-banner blue">
                   <Icon name="worktree" size={15} />
-                  <span>此分支已在另一个工作树中检出：{selectedBranch.worktreePath}（不能直接在当前工作树切换，可打开对应工作树）</span>
+                  <span>{t("此分支已在另一个工作树中检出：{v0}（不能直接在当前工作树切换，可打开对应工作树）", { v0: (selectedBranch.worktreePath) })}</span>
                 </div>
               )}
 
               <div className="detail-section">
                 <div className="section-label">
                   {selectedBranch.kind === "local"
-                    ? `分支操作（合并 / 变基均作用于当前分支 ${cur}）`
-                    : "可用操作"}
+                    ? t("分支操作（合并 / 变基均作用于当前分支{v0}）", { v0: (cur) })
+                    : t("可用操作")}
                 </div>
                 <div className="action-btn-grid">
                   {selectedBranch.kind === "local" && (
@@ -2254,24 +2615,17 @@ export function RepoWorkspace({
                           className="primary"
                           onClick={() => onOpenInCurrentWindow(selectedBranch.worktreePath!)}
                         >
-                          <Icon name="worktree" size={14} /> 打开所在工作树
-                        </button>
+                          <Icon name="worktree" size={14} />{t("打开所在工作树")}</button>
                       ) : (
                         <button
                           className="primary"
                           disabled={selectedBranch.current || busy}
                           onClick={() => doCheckout(selectedBranch.name)}
-                        >
-                          检出此分支
-                        </button>
+                        >{t("检出此分支")}</button>
                       )}
-                      <button disabled={selectedBranch.current || mergeBlocked || busy} onClick={() => doMerge(selectedBranch.name)}>
-                        合并到当前分支
-                      </button>
-                      <button disabled={selectedBranch.current || mergeBlocked || busy} onClick={() => doRebase(selectedBranch.name)}>
-                        当前分支变基到此分支
-                      </button>
-                      <button onClick={() => doCreateBranch(selectedBranch.name, selectedBranch.name)}>在此分支上新建分支…</button>
+                      <button disabled={selectedBranch.current || mergeBlocked || busy} onClick={() => doMerge(selectedBranch.name)}>{t("合并到当前分支")}</button>
+                      <button disabled={selectedBranch.current || mergeBlocked || busy} onClick={() => doRebase(selectedBranch.name)}>{t("当前分支变基到此分支")}</button>
+                      <button onClick={() => doCreateBranch(selectedBranch.name, selectedBranch.name)}>{t("在此分支上新建分支…")}</button>
                       <button
                         onClick={() =>
                           openWorktreeForm({
@@ -2281,21 +2635,16 @@ export function RepoWorkspace({
                           })
                         }
                       >
-                        <Icon name="worktree" size={14} /> 在此分支上新建工作树…
-                      </button>
-                      <button onClick={() => doRenameBranch(selectedBranch)}>重命名分支…</button>
-                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>在日志中查看此分支</button>
-                      <button className="danger-outline" disabled={selectedBranch.current || busy} onClick={() => doDeleteBranch(selectedBranch.name)}>
-                        删除分支…
-                      </button>
+                        <Icon name="worktree" size={14} />{t("在此分支上新建工作树…")}</button>
+                      <button onClick={() => doRenameBranch(selectedBranch)}>{t("重命名分支…")}</button>
+                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>{t("在日志中查看此分支")}</button>
+                      <button className="danger-outline" disabled={selectedBranch.current || busy} onClick={() => doDeleteBranch(selectedBranch.name)}>{t("删除分支…")}</button>
                     </>
                   )}
                   {selectedBranch.kind === "remote" && (
                     <>
-                      <button className="primary" disabled={busy} onClick={() => checkoutRemoteBranch(selectedBranch)}>
-                        检出为本地分支
-                      </button>
-                      <button disabled={mergeBlocked || busy} onClick={() => doMerge(selectedBranch.name)}>合并到当前分支</button>
+                      <button className="primary" disabled={busy} onClick={() => checkoutRemoteBranch(selectedBranch)}>{t("检出为本地分支")}</button>
+                      <button disabled={mergeBlocked || busy} onClick={() => doMerge(selectedBranch.name)}>{t("合并到当前分支")}</button>
                       <button
                         onClick={() =>
                           openWorktreeForm({
@@ -2304,48 +2653,44 @@ export function RepoWorkspace({
                             branch: selectedBranch.name.split("/").slice(1).join("/") || selectedBranch.name,
                           })
                         }
-                      >
-                        在此远程分支上新建工作树…
-                      </button>
-                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>在日志中查看此分支</button>
+                      >{t("在此远程分支上新建工作树…")}</button>
+                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>{t("在日志中查看此分支")}</button>
                     </>
                   )}
                   {selectedBranch.kind === "tag" && (
                     <>
-                      <button onClick={() => doCreateBranch(selectedBranch.name, selectedBranch.name)}>在此标签上新建分支…</button>
-                      <button onClick={() => openWorktreeForm({ mode: "detach", start: selectedBranch.name })}>在此标签上新建工作树…</button>
-                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>在日志中查看此标签</button>
+                      <button onClick={() => doCreateBranch(selectedBranch.name, selectedBranch.name)}>{t("在此标签上新建分支…")}</button>
+                      <button onClick={() => openWorktreeForm({ mode: "detach", start: selectedBranch.name })}>{t("在此标签上新建工作树…")}</button>
+                      <button onClick={() => { setBranchFilter(selectedBranch.name); setView("log"); }}>{t("在日志中查看此标签")}</button>
                       <button
                         className="danger-outline"
                         onClick={() =>
                           setConfirm({
-                            title: "删除本地标签",
-                            message: `确定删除本地标签 ${selectedBranch.name} 吗？远程同名标签不会被删除。`,
-                            confirmLabel: "删除标签",
+                            title: t("删除本地标签"),
+                            message: t("确定删除本地标签{v0}吗？远程同名标签不会被删除。", { v0: (selectedBranch.name) }),
+                            confirmLabel: t("删除标签"),
                             danger: true,
                             onConfirm: () =>
-                              void runOp("删除标签", () => api.deleteTag(root, selectedBranch.name), `已删除标签 ${selectedBranch.name}`),
+                              void runOp(t("删除标签"), () => api.deleteTag(root, selectedBranch.name), t("已删除标签{v0}", { v0: (selectedBranch.name) })),
                           })
                         }
-                      >
-                        删除本地标签…
-                      </button>
+                      >{t("删除本地标签…")}</button>
                     </>
                   )}
                 </div>
               </div>
 
               <div className="detail-section">
-                <div className="section-label">详细信息</div>
+                <div className="section-label">{t("详细信息")}</div>
                 <div className="kv-table">
                   {selectedBranch.upstream && (
                     <div className="kv-row">
-                      <span className="kv-label">上游分支</span>
+                      <span className="kv-label">{t("上游分支")}</span>
                       <span className="mono">{selectedBranch.upstream}</span>
                     </div>
                   )}
                   <div className="kv-row">
-                    <span className="kv-label">最新提交</span>
+                    <span className="kv-label">{t("最新提交")}</span>
                     <span className="mono">
                       {selectedBranch.oid.slice(0, 10)}
                       <button
@@ -2355,18 +2700,16 @@ export function RepoWorkspace({
                           setView("log");
                           setTimeout(() => setSelectedOid(selectedBranch.oid), 250);
                         }}
-                      >
-                        在日志中查看
-                      </button>
+                      >{t("在日志中查看")}</button>
                     </span>
                   </div>
                   <div className="kv-row align-top">
-                    <span className="kv-label">提交说明</span>
+                    <span className="kv-label">{t("提交说明")}</span>
                     <span className="branch-subject">{selectedBranch.subject || "—"}</span>
                   </div>
                   {selectedBranch.worktreePath && (
                     <div className="kv-row">
-                      <span className="kv-label">工作树位置</span>
+                      <span className="kv-label">{t("工作树位置")}</span>
                       <span className="mono wrap">{selectedBranch.worktreePath}</span>
                     </div>
                   )}
@@ -2387,31 +2730,28 @@ export function RepoWorkspace({
       <div className="view-body row">
         <div className="list-col" style={{ width: worktreesLeftW }}>
           <div className="panel-header">
-            <span className="panel-title">工作树（{worktrees.length}）</span>
+            <span className="panel-title">{t("工作树（{v0}）", { v0: (worktrees.length) })}</span>
             <div className="panel-header-actions">
               <button
                 className="icon-btn"
-                title="清理已失效的工作树记录"
+                title={t("清理已失效的工作树记录")}
                 disabled={busy}
                 onClick={() =>
                   void runOp(
-                    "清理失效工作树记录",
+                    t("清理失效工作树记录"),
                     () => api.pruneWorktrees(root),
-                    "已清理失效记录"
+                    t("已清理失效记录")
                   )
                 }
               >
                 <Icon name="refresh" size={14} />
               </button>
               <button className="small-btn primary-soft" onClick={() => openWorktreeForm()}>
-                <Icon name="plus" size={13} /> 新建工作树
-              </button>
+                <Icon name="plus" size={13} />{t("新建工作树")}</button>
             </div>
           </div>
 
-          <div className="worktree-info-bar">
-            工作树让多个目录共享同一仓库，各自检出不同分支，适合并行开发。
-          </div>
+          <div className="worktree-info-bar">{t("工作树让多个目录共享同一仓库，各自检出不同分支，适合并行开发。")}</div>
 
           <div className="branch-list-scroll">
             {worktrees.map((w) => {
@@ -2424,17 +2764,17 @@ export function RepoWorkspace({
                   onContextMenu={(ev) => {
                     const isCurrentRepoRoot = w.path === root;
                     openMenu(ev, [
-                      { label: "在当前窗口打开", disabled: isCurrentRepoRoot, action: () => onOpenInCurrentWindow(w.path) },
-                      { label: "在新窗口打开", disabled: isCurrentRepoRoot, action: () => onOpenInNewWindow(w.path) },
-                      { label: "在访达中显示", action: () => void api.revealInFinder(w.path, null) },
-                      { label: "复制路径", action: () => void navigator.clipboard.writeText(w.path) },
+                      { label: t("在当前窗口打开"), disabled: isCurrentRepoRoot, action: () => onOpenInCurrentWindow(w.path) },
+                      { label: t("在新窗口打开"), disabled: isCurrentRepoRoot, action: () => onOpenInNewWindow(w.path) },
+                      { label: t("在访达中显示"), action: () => void api.revealInFinder(w.path, null) },
+                      { label: t("复制路径"), action: () => void navigator.clipboard.writeText(w.path) },
                       { separator: true },
                       w.locked
-                        ? { label: "解锁工作树", action: () => void runOp("解锁工作树", () => api.lockWorktree(root, w.path, true), "已解锁") }
-                        : { label: "锁定工作树（防止被清理）", action: () => void runOp("锁定工作树", () => api.lockWorktree(root, w.path, false, "由 GitNest 锁定"), "已锁定") },
+                        ? { label: t("解锁工作树"), action: () => void runOp(t("解锁工作树"), () => api.lockWorktree(root, w.path, true), t("已解锁")) }
+                        : { label: t("锁定工作树（防止被清理）"), action: () => void runOp(t("锁定工作树"), () => api.lockWorktree(root, w.path, false, t("由 GitNest 锁定")), t("已锁定")) },
                       { separator: true },
                       {
-                        label: "移除工作树…",
+                        label: t("移除工作树…"),
                         danger: true,
                         disabled: w.isMain || isCurrentRepoRoot,
                         action: () => removeWorktreeFlow(w),
@@ -2445,12 +2785,12 @@ export function RepoWorkspace({
                   <div className="wt-card-top">
                     <Icon name="worktree" size={15} className="accent-icon" />
                     <span className="wt-card-name">{dirName}</span>
-                    {w.isMain && <span className="chip blue">主工作区</span>}
-                    {w.path === root && <span className="chip ok">当前所在</span>}
+                    {w.isMain && <span className="chip blue">{t("主工作区")}</span>}
+                    {w.path === root && <span className="chip ok">{t("当前所在")}</span>}
                     {w.locked && <Icon name="lock" size={12} className="warn-icon" />}
                   </div>
                   <div className="wt-card-branch">
-                    {w.branch ? w.branch.replace(/^refs\/heads\//, "") : w.detached ? `游离 @ ${w.head?.slice(0, 8) ?? ""}` : "（无分支）"}
+                    {w.branch ? w.branch.replace(/^refs\/heads\//, "") : w.detached ? t("游离 @{v0}", { v0: (w.head?.slice(0, 8) ?? "") }) : t("（无分支）")}
                   </div>
                   <div className="wt-card-path" title={w.path}>
                     {w.path}
@@ -2471,7 +2811,7 @@ export function RepoWorkspace({
 
         <div className="detail-pane">
           {!selectedWt ? (
-            <div className="diff-empty">选择左侧工作树查看详情</div>
+            <div className="diff-empty">{t("选择左侧工作树查看详情")}</div>
           ) : (
             <div className="branch-detail-card">
               <div className="branch-detail-head">
@@ -2479,94 +2819,83 @@ export function RepoWorkspace({
                 <h3 className="branch-detail-name">{selectedWt.path}</h3>
               </div>
               <div className="tag-row">
-                {selectedWt.isMain && <span className="chip blue">主工作区</span>}
-                {selectedWt.path === root && <span className="chip ok">当前标签页所在工作树</span>}
-                {selectedWt.detached && <span className="chip warn">游离状态</span>}
+                {selectedWt.isMain && <span className="chip blue">{t("主工作区")}</span>}
+                {selectedWt.path === root && <span className="chip ok">{t("当前标签页所在工作树")}</span>}
+                {selectedWt.detached && <span className="chip warn">{t("游离状态")}</span>}
                 {selectedWt.locked && (
-                  <span className="chip warn">已锁定{selectedWt.lockReason ? `：${selectedWt.lockReason}` : ""}</span>
+                  <span className="chip warn">{t("已锁定{v0}", { v0: (selectedWt.lockReason ? `：${selectedWt.lockReason}` : "") })}</span>
                 )}
-                {selectedWt.prunable && <span className="chip danger">目录已不存在（可清理）</span>}
+                {selectedWt.prunable && <span className="chip danger">{t("目录已不存在（可清理）")}</span>}
               </div>
 
               <div className="detail-section">
-                <div className="section-label">操作</div>
+                <div className="section-label">{t("操作")}</div>
                 <div className="action-btn-grid">
                   <button
                     className="primary"
                     disabled={selectedWt.path === root}
                     onClick={() => onOpenInCurrentWindow(selectedWt.path)}
-                  >
-                    在当前窗口打开
-                  </button>
+                  >{t("在当前窗口打开")}</button>
                   <button disabled={selectedWt.path === root} onClick={() => onOpenInNewWindow(selectedWt.path)}>
-                    <Icon name="window" size={14} /> 在新窗口打开
-                  </button>
-                  <button onClick={() => void api.revealInFinder(selectedWt.path, null)}>在访达中显示</button>
+                    <Icon name="window" size={14} />{t("在新窗口打开")}</button>
+                  <button onClick={() => void api.revealInFinder(selectedWt.path, null)}>{t("在访达中显示")}</button>
                   <button
                     onClick={() => {
                       void navigator.clipboard.writeText(selectedWt.path);
-                      showToast("已复制工作树路径", "info");
+                      showToast(t("已复制工作树路径"), "info");
                     }}
-                  >
-                    复制路径
-                  </button>
+                  >{t("复制路径")}</button>
                   <button
                     disabled={busy}
                     onClick={() =>
                       selectedWt.locked
-                        ? void runOp("解锁工作树", () => api.lockWorktree(root, selectedWt.path, true), "已解锁工作树")
+                        ? void runOp(t("解锁工作树"), () => api.lockWorktree(root, selectedWt.path, true), t("已解锁工作树"))
                         : void runOp(
-                            "锁定工作树",
-                            () => api.lockWorktree(root, selectedWt.path, false, "由 GitNest 锁定"),
-                            "已锁定工作树"
+                            t("锁定工作树"),
+                            () => api.lockWorktree(root, selectedWt.path, false, t("由 GitNest 锁定")),
+                            t("已锁定工作树")
                           )
                     }
                   >
-                    {selectedWt.locked ? "解锁工作树" : "锁定工作树"}
+                    {selectedWt.locked ? t("解锁工作树") : t("锁定工作树")}
                   </button>
                   {selectedWt.prunable && (
                     <button
                       disabled={busy}
-                      onClick={() => void runOp("清理失效工作树记录", () => api.pruneWorktrees(root), "已清理失效记录")}
-                    >
-                      清理此失效记录
-                    </button>
+                      onClick={() => void runOp(t("清理失效工作树记录"), () => api.pruneWorktrees(root), t("已清理失效记录"))}
+                    >{t("清理此失效记录")}</button>
                   )}
                   <button
                     className="danger-outline"
                     disabled={selectedWt.isMain || selectedWt.path === root || busy}
                     onClick={() => removeWorktreeFlow(selectedWt)}
-                  >
-                    移除工作树…
-                  </button>
+                  >{t("移除工作树…")}</button>
                 </div>
                 {selectedWt.prunable && (
-                  <div className="field-hint" style={{ marginTop: 8 }}>
-                    该工作树目录已不存在。若只是想清理记录，点击「清理失效工作树记录」即可；若仍想强制移除，请先解锁。
-                  </div>
+                  <div className="field-hint" style={{ marginTop: 8 }}>{t("该工作树目录已不存在。若只是想清理记录，点击「清理失效工作树记录」即可；若仍想强制移除，请先解锁。")}</div>
                 )}
               </div>
 
               <div className="detail-section">
-                <div className="section-label">详细信息</div>
+                <div className="section-label">{t("详细信息")}</div>
                 <div className="kv-table">
                   <div className="kv-row">
-                    <span className="kv-label">检出分支</span>
+                    <span className="kv-label">{t("检出分支")}</span>
                     <span>
                       {selectedWt.branch
                         ? selectedWt.branch.replace(/^refs\/heads\//, "")
                         : selectedWt.detached
-                          ? "游离状态（未关联分支）"
+                          ? t("游离状态（未关联分支）")
                           : "—"}
                     </span>
                   </div>
                   <div className="kv-row">
-                    <span className="kv-label">当前提交</span>
+                    <span className="kv-label">{t("当前提交")}</span>
                     <span className="mono">{selectedWt.head ?? "—"}</span>
                   </div>
                   <div className="kv-row">
-                    <span className="kv-label">多工作树规则</span>
-                    <span className="muted small">同一分支不能同时在两个工作树检出</span>
+                    <span className="kv-label">{t("多工作树规则")}</span>
+                    <span className="muted small">{t("同一分支不能同时在两个工作树检出")}</span>
                   </div>
                 </div>
               </div>
@@ -2585,30 +2914,27 @@ export function RepoWorkspace({
       <div className="view-body row">
         <div className="list-col" style={{ width: stashesLeftW }}>
           <div className="panel-header">
-            <span className="panel-title">储藏（{stashes.length}）</span>
+            <span className="panel-title">{t("储藏（{v0}）", { v0: (stashes.length) })}</span>
             <button
               className="small-btn primary-soft"
               disabled={busy}
               onClick={() =>
                 setPrompt({
-                  title: "储藏当前更改",
-                  label: "将临时收起工作区与暂存区的改动（可填写备注，留空则自动命名）",
-                  placeholder: "例如：半成品登录页调整",
+                  title: t("储藏当前更改"),
+                  label: t("将临时收起工作区与暂存区的改动（可填写备注，留空则自动命名）"),
+                  placeholder: t("例如：半成品登录页调整"),
                   allowEmpty: true,
                   onSubmit: (msg) =>
-                    void runOp("储藏更改", () => api.stashSave(root, msg.trim() || null), "已储藏当前更改"),
+                    void runOp(t("储藏更改"), () => api.stashSave(root, msg.trim() || null), t("已储藏当前更改")),
                 })
               }
             >
-              <Icon name="plus" size={13} /> 储藏更改
-            </button>
+              <Icon name="plus" size={13} />{t("储藏更改")}</button>
           </div>
-          <div className="worktree-info-bar">
-            储藏会临时收起工作区的改动。应用时可选「保留在储藏列表」或「应用后移除」。
-          </div>
+          <div className="worktree-info-bar">{t("储藏会临时收起工作区的改动。应用时可选「保留在储藏列表」或「应用后移除」。")}</div>
           <div className="branch-list-scroll">
             {stashes.length === 0 ? (
-              <div className="empty-state small">暂无储藏记录</div>
+              <div className="empty-state small">{t("暂无储藏记录")}</div>
             ) : (
               stashes.map((s) => (
                 <div
@@ -2617,10 +2943,10 @@ export function RepoWorkspace({
                   onClick={() => setSelectedStash(s.index)}
                   onContextMenu={(ev) =>
                     openMenu(ev, [
-                      { label: "应用并保留在储藏列表", action: () => doStashApply(s, false) },
-                      { label: "应用并移除储藏", action: () => doStashApply(s, true) },
+                      { label: t("应用并保留在储藏列表"), action: () => doStashApply(s, false) },
+                      { label: t("应用并移除储藏"), action: () => doStashApply(s, true) },
                       { separator: true },
-                      { label: "删除此储藏…", danger: true, action: () => doStashDrop(s) },
+                      { label: t("删除此储藏…"), danger: true, action: () => doStashDrop(s) },
                     ])
                   }
                 >
@@ -2646,7 +2972,7 @@ export function RepoWorkspace({
 
         <div className="detail-pane">
           {!cur ? (
-            <div className="diff-empty">选择一条储藏查看改动内容</div>
+            <div className="diff-empty">{t("选择一条储藏查看改动内容")}</div>
           ) : (
             <div className="detail-pane col">
               <div className="stash-detail-bar">
@@ -2655,15 +2981,9 @@ export function RepoWorkspace({
                   <div className="muted tiny">{cur.index} · {fullTime(cur.time)}</div>
                 </div>
                 <div className="spacer" />
-                <button disabled={busy || mergeBlocked} onClick={() => doStashApply(cur, false)} title="恢复改动，同时保留这条储藏记录">
-                  应用（保留储藏）
-                </button>
-                <button className="primary" disabled={busy || mergeBlocked} onClick={() => doStashApply(cur, true)} title="恢复改动并从储藏列表中删除此条记录">
-                  应用并移除
-                </button>
-                <button className="danger-outline" disabled={busy} onClick={() => doStashDrop(cur)}>
-                  删除
-                </button>
+                <button disabled={busy || mergeBlocked} onClick={() => doStashApply(cur, false)} title={t("恢复改动，同时保留这条储藏记录")}>{t("应用（保留储藏）")}</button>
+                <button className="primary" disabled={busy || mergeBlocked} onClick={() => doStashApply(cur, true)} title={t("恢复改动并从储藏列表中删除此条记录")}>{t("应用并移除")}</button>
+                <button className="danger-outline" disabled={busy} onClick={() => doStashDrop(cur)}>{t("删除")}</button>
               </div>
               <div className="flex-fill-col">
                 <DiffView diff={stashDiff} loading={diffLoading && !stashDiff} sideBySide={sideBySide} />
@@ -2677,19 +2997,19 @@ export function RepoWorkspace({
 
   const doStashApply = (s: StashItem, pop: boolean) => {
     void runOp(
-      pop ? "应用并移除储藏" : "应用储藏",
+      pop ? t("应用并移除储藏") : t("应用储藏"),
       () => (pop ? api.stashPop(root, s.index) : api.stashApply(root, s.index)),
-      pop ? "已应用并移除该储藏" : "已应用储藏（原储藏仍保留）"
+      pop ? t("已应用并移除该储藏") : t("已应用储藏（原储藏仍保留）")
     );
   };
 
   const doStashDrop = (s: StashItem) => {
     setConfirm({
-      title: "删除储藏",
-      message: `确定删除 ${s.index} 吗？\n「${s.message}」\n删除后无法恢复。`,
-      confirmLabel: "删除储藏",
+      title: t("删除储藏"),
+      message: t("确定删除{v0}吗？\n「{v1}」\n删除后无法恢复。", { v0: (s.index), v1: (s.message) }),
+      confirmLabel: t("删除储藏"),
       danger: true,
-      onConfirm: () => void runOp("删除储藏", () => api.stashDrop(root, s.index), "已删除储藏"),
+      onConfirm: () => void runOp(t("删除储藏"), () => api.stashDrop(root, s.index), t("已删除储藏")),
     });
   };
 
@@ -2706,41 +3026,32 @@ export function RepoWorkspace({
       {operation && (
         <div className={`operation-banner op-${operation}`}>
           <Icon name="warning" size={15} />
-          <span>
-            正在进行<strong>「{operationLabel(operation)}」</strong>操作
-            {conflicts.length > 0 ? `，还有 ${conflicts.length} 个文件冲突未解决` : "，所有冲突已解决，可以继续操作"}。
-          </span>
+          <span>{t("正在进行")} <strong>{operationLabel(operation)}</strong>{conflicts.length > 0 ? t("，还有{v0}个文件冲突未解决", { v0: conflicts.length }) : t("，所有冲突已解决，可以继续操作")}</span>
           <div className="spacer" />
           {conflicts.length > 0 && (
-            <button className="small-btn" onClick={() => setView("commit")}>
-              去处理冲突
-            </button>
+            <button className="small-btn" onClick={() => setView("commit")}>{t("去处理冲突")}</button>
           )}
           <button
             className="small-btn primary"
             disabled={busy || conflicts.length > 0}
             onClick={() =>
-              void runOp(`继续${operationLabel(operation)}`, () => api.continueOperation(root), `已继续并完成${operationLabel(operation)}`)
+              void runOp(t("继续{v0}", { v0: (operationLabel(operation)) }), () => api.continueOperation(root), t("已继续并完成{v0}", { v0: (operationLabel(operation)) }))
             }
-          >
-            继续{operationLabel(operation)}
-          </button>
+          >{t("继续{v0}", { v0: (operationLabel(operation)) })}</button>
           <button
             className="small-btn"
             disabled={busy}
             onClick={() =>
               setConfirm({
-                title: `放弃${operationLabel(operation)}`,
-                message: `确定放弃当前正在进行的${operationLabel(operation)}操作并回到操作前状态吗？`,
-                confirmLabel: `放弃${operationLabel(operation)}`,
+                title: t("放弃{v0}", { v0: (operationLabel(operation)) }),
+                message: t("确定放弃当前正在进行的{v0}操作并回到操作前状态吗？", { v0: (operationLabel(operation)) }),
+                confirmLabel: t("放弃{v0}", { v0: (operationLabel(operation)) }),
                 danger: true,
                 onConfirm: () =>
-                  void runOp(`放弃${operationLabel(operation)}`, () => api.abortOperation(root), `已放弃${operationLabel(operation)}`),
+                  void runOp(t("放弃{v0}", { v0: (operationLabel(operation)) }), () => api.abortOperation(root), t("已放弃{v0}", { v0: (operationLabel(operation)) })),
               })
             }
-          >
-            放弃{operationLabel(operation)}
-          </button>
+          >{t("放弃{v0}", { v0: (operationLabel(operation)) })}</button>
         </div>
       )}
 
@@ -2755,7 +3066,7 @@ export function RepoWorkspace({
       {busy && (
         <div className="busy-pill">
           <span className="spinner" />
-          <span>{busyLabel ?? "正在执行操作"}…</span>
+          <span>{busyLabel ?? t("正在执行操作")}…</span>
         </div>
       )}
 
@@ -2816,11 +3127,243 @@ export function RepoWorkspace({
           onResolved={() => {
             setConflictFile(null);
             refreshAll();
-            showToast("冲突文件已保存并标记为已解决", "ok");
+            showToast(t("冲突文件已保存并标记为已解决"), "ok");
           }}
           showToast={showToast}
         />
       )}
     </div>
+  );
+}
+
+function formatLogDate(ts: number): string {
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function sortRefsForRow(refs: RefChip[]): RefChip[] {
+  const weight = (r: RefChip) => {
+    if (r.kind === "local" && r.head) return 0;
+    if (r.kind === "local") return 1;
+    if (r.kind === "tag") return 2;
+    if (r.kind === "remote") return 3;
+    return 4;
+  };
+  return [...refs].sort((a, b) => weight(a) - weight(b));
+}
+
+function authorInitials(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return "?";
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
+function authorAvatarClass(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return `av-${h % 8}`;
+}
+
+interface LogRefFilterPopoverProps {
+  open: boolean;
+  onClose: () => void;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  branchFilter: string;
+  onSelect: (value: string) => void;
+  branches: BranchList | null;
+  currentBranchName: string | null;
+}
+
+interface RefOpt {
+  value: string;
+  label: string;
+  group: string;
+  icon?: "branch" | "fetch" | "filter";
+}
+
+function LogRefFilterPopover({
+  open,
+  onClose,
+  anchorRef,
+  branchFilter,
+  onSelect,
+  branches,
+  currentBranchName,
+}: LogRefFilterPopoverProps) {
+  useLang();
+  const [q, setQ] = useState("");
+  const [active, setActive] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQ("");
+      setActive(0);
+    }
+  }, [open]);
+
+  const allOpts: RefOpt[] = [
+    { value: "", label: t("全部分支与引用"), group: t("范围"), icon: "filter" },
+    { value: "__head__", label: t("当前分支（{v0}）", { v0: (currentBranchName ?? "HEAD") }), group: t("范围"), icon: "branch" },
+    ...(branches?.locals ?? []).map((b): RefOpt => ({ value: b.name, label: b.name, group: t("本地分支"), icon: "branch" })),
+    ...(branches?.remotes ?? []).map((b): RefOpt => ({ value: b.name, label: b.name, group: t("远程分支"), icon: "fetch" })),
+  ];
+  const ql = q.trim().toLowerCase();
+  const opts = ql ? allOpts.filter((o) => o.label.toLowerCase().includes(ql)) : allOpts;
+
+  const move = (dir: number) => {
+    if (!opts.length) return;
+    const next = (active + dir + opts.length) % opts.length;
+    setActive(next);
+    requestAnimationFrame(() => listRef.current?.querySelector(`[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" }));
+  };
+
+  return (
+    <Popover open={open} anchorRef={anchorRef} onClose={onClose} width={290} maxHeight={440} className="filter-pop">
+      <div className="popover-search">
+        <Icon name="search" size={13} />
+        <input
+          autoFocus
+          value={q}
+          placeholder={t("搜索分支或引用…")}
+          onChange={(e) => {
+            setQ(e.target.value);
+            setActive(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              move(1);
+            } else if (e.key=== "ArrowUp") {
+              e.preventDefault();
+              move(-1);
+            } else if (e.key=== "Enter") {
+              e.preventDefault();
+              e.stopPropagation();
+              if (opts[active]) onSelect(opts[active].value);
+            }
+          }}
+        />
+      </div>
+      <div ref={listRef} className="branch-pop-list">
+        {opts.length === 0 && <div className="list-empty">{t("无匹配的分支")}</div>}
+        {opts.map((o, i) => {
+          const showHead = i === 0 || opts[i - 1].group !== o.group;
+          const selected = o.value === branchFilter;
+          return (
+            <div key={`${o.group}-${o.value || "__all__"}`}>
+              {showHead && <div className="branch-section-head">{o.group}</div>}
+              <button
+                type="button"
+                data-idx={i}
+                className={`branch-option ${selected ? "current" : ""} ${i === active ? "active" : ""}`}
+                onMouseEnter={() => setActive(i)}
+                onClick={() => onSelect(o.value)}
+              >
+                <span className="branch-opt-check">
+                  {selected ? <Icon name="check" size={13} /> : o.icon ? <Icon name={o.icon} size={12} /> : null}
+                </span>
+                <span className="branch-opt-name">{o.label}</span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </Popover>
+  );
+}
+
+interface LogAuthorFilterPopoverProps {
+  open: boolean;
+  onClose: () => void;
+  anchorRef: React.RefObject<HTMLButtonElement | null>;
+  authorFilter: string;
+  onSelect: (name: string) => void;
+  authors: { name: string; email: string; count: number }[];
+}
+
+function LogAuthorFilterPopover({
+  open,
+  onClose,
+  anchorRef,
+  authorFilter,
+  onSelect,
+  authors,
+}: LogAuthorFilterPopoverProps) {
+  useLang();
+  const [q, setQ] = useState("");
+  const [active, setActive] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (open) {
+      setQ("");
+      setActive(0);
+    }
+  }, [open]);
+
+  const rows = [
+    { name: "", label: t("全部作者"), count: 0, isAll: true },
+    ...authors.map((a) => ({ name: a.name, label: a.name, count: a.count, isAll: false })),
+  ].filter((r) => !q.trim() || r.label.toLowerCase().includes(q.trim().toLowerCase()));
+
+  const move = (dir: number) => {
+    if (!rows.length) return;
+    const next = (active + dir + rows.length) % rows.length;
+    setActive(next);
+    requestAnimationFrame(() => listRef.current?.querySelector(`[data-idx="${next}"]`)?.scrollIntoView({ block: "nearest" }));
+  };
+
+  return (
+    <Popover open={open} anchorRef={anchorRef} onClose={onClose} width={280} maxHeight={400} className="filter-pop">
+      <div className="popover-search">
+        <Icon name="search" size={13} />
+        <input
+          autoFocus
+          value={q}
+          placeholder={t("搜索作者…")}
+          onChange={(e) => {
+            setQ(e.target.value);
+            setActive(0);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              move(1);
+            } else if (e.key=== "ArrowUp") {
+              e.preventDefault();
+              move(-1);
+            } else if (e.key=== "Enter") {
+              e.preventDefault();
+              e.stopPropagation();
+              if (rows[active]) onSelect(rows[active].name);
+            }
+          }}
+        />
+      </div>
+      <div ref={listRef} className="branch-pop-list">
+        {rows.length === 0 && <div className="list-empty">{t("无匹配的作者")}</div>}
+        {rows.map((r, i) => {
+          const selected = r.name === authorFilter;
+          return (
+            <button
+              key={r.name || "__all__"}
+              type="button"
+              data-idx={i}
+              className={`branch-option ${selected ? "current" : ""} ${i === active ? "active" : ""}`}
+              onMouseEnter={() => setActive(i)}
+              onClick={() => onSelect(r.name)}
+            >
+              <span className="branch-opt-check">{selected && <Icon name="check" size={13} />}</span>
+              <span className="branch-opt-name">{r.label}</span>
+              {!r.isAll && <span className="count-chip">{r.count}</span>}
+            </button>
+          );
+        })}
+      </div>
+    </Popover>
   );
 }

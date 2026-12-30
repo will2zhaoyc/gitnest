@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { Icon } from "./Icon";
+import { SelectDropdown } from "./Popover";
 
+import { t, useLang } from "../i18n";
 // ---------------------------------------------------------------------------
 // ConfirmModal: pure Chinese confirmation dialog replacing English ask() boxes
 // ---------------------------------------------------------------------------
@@ -22,13 +24,14 @@ export function ConfirmModal({
   title,
   message,
   files,
-  confirmLabel = "确定",
+  confirmLabel = t("确定"),
   danger = false,
   checkboxLabel,
   initialChecked = false,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
+  useLang();
   const [checked, setChecked] = useState(initialChecked);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -67,7 +70,7 @@ export function ConfirmModal({
                   {f}
                 </div>
               ))}
-              {files.length > 12 && <div className="confirm-file-more">… 等共 {files.length} 项</div>}
+              {files.length > 12 && <div className="confirm-file-more">{t("… 等共{v0}项", { v0: (files.length) })}</div>}
             </div>
           )}
           {checkboxLabel && (
@@ -83,9 +86,7 @@ export function ConfirmModal({
           )}
         </div>
         <footer className="modal-foot right">
-          <button ref={cancelRef} onClick={onCancel}>
-            取消
-          </button>
+          <button ref={cancelRef} onClick={onCancel}>{t("取消")}</button>
           <button
             ref={confirmRef}
             className={danger ? "danger-btn" : "primary"}
@@ -133,6 +134,7 @@ interface FormModalProps {
 }
 
 export function FormModal({ title, subtitle, fields, actions, validate, onSubmit, onCancel }: FormModalProps) {
+  useLang();
   const [values, setValues] = useState<Record<string, string | boolean>>(() => {
     const init: Record<string, string | boolean> = {};
     for (const f of fields) {
@@ -162,7 +164,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
 
-  const acts: FormAction[] = actions ?? [{ id: "ok", label: "确定", primary: true }];
+  const acts: FormAction[] = actions ?? [{ id: "ok", label: t("确定"), primary: true }];
 
   const submit = (actionId: string) => {
     const err = validate?.(values) ?? null;
@@ -183,7 +185,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
             <h3>{title}</h3>
             {subtitle && <div className="modal-sub">{subtitle}</div>}
           </div>
-          <button className="icon-btn" title="关闭 (Esc)" onClick={onCancel}>
+          <button className="icon-btn" title={t("关闭 (Esc)")} onClick={onCancel}>
             <Icon name="close" size={16} />
           </button>
         </header>
@@ -275,7 +277,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
                       onClick={async () => {
                         try {
                           const picked = await api.browseDirectory(
-                            "选择工作树所在位置",
+                            t("选择工作树所在位置"),
                             String(values[f.key] ?? "") || null
                           );
                           if (picked) setVal(picked);
@@ -283,9 +285,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
                           /* ignore */
                         }
                       }}
-                    >
-                      浏览…
-                    </button>
+                    >{t("浏览…")}</button>
                   )}
                 </div>
               </div>
@@ -294,7 +294,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
           {error && <div className="error-box">{error}</div>}
         </div>
         <footer className="modal-foot right">
-          <button onClick={onCancel}>取消</button>
+          <button onClick={onCancel}>{t("取消")}</button>
           {acts.map((a) => (
             <button
               key={a.id}
@@ -315,6 +315,7 @@ export function FormModal({ title, subtitle, fields, actions, validate, onSubmit
 // ---------------------------------------------------------------------------
 
 export function ShortcutsModal({ onClose }: { onClose: () => void }) {
+  useLang();
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -328,36 +329,37 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
 
   const groups: { title: string; rows: [string, string][] }[] = [
     {
-      title: "窗口与多仓库标签",
+      title: t("窗口与多仓库标签"),
       rows: [
-        ["打开仓库到当前窗口", "⌘O"],
-        ["在新窗口打开仓库", "⇧⌘O"],
-        ["新建空窗口", "⌘N"],
-        ["关闭当前标签页", "⌘W"],
-        ["关闭整个窗口", "⇧⌘W"],
-        ["上一个 / 下一个仓库标签", "⌥⌘← / ⌥⌘→ 或 ⌃⇧Tab / ⌃Tab"],
-        ["在访达中显示当前仓库", "顶部更多菜单"],
+        [t("打开仓库到当前窗口"), "⌘O"],
+        [t("在新窗口打开仓库"), "⇧⌘O"],
+        [t("新建空窗口"), "⌘N"],
+        [t("关闭当前标签页"), "⌘W"],
+        [t("关闭整个窗口"), "⇧⌘W"],
+        [t("上一个 / 下一个仓库标签"), t("⌥⌘← / ⌥⌘→ 或 ⌃⇧Tab / ⌃Tab")],
+        [t("在访达中显示当前仓库"), t("顶部更多菜单")],
       ],
     },
     {
-      title: "视图与刷新",
+      title: t("视图与刷新"),
       rows: [
-        ["切到提交视图", "⌘K"],
-        ["切到日志视图", "⌘9"],
-        ["刷新当前仓库", "⌘R"],
-        ["显示 / 隐藏控制台", "⌘J"],
-        ["在日志中聚焦搜索框", "⌘F（日志视图内）"],
-        ["日志 / 文件列表上下移动", "↑ / ↓"],
-        ["提交 / 修订提交", "⌘Enter（在提交框内）"],
-        ["关闭菜单、弹窗或筛选", "Esc"],
+        [t("切到提交视图"), "⌘K"],
+        [t("切到日志视图"), "⌘9"],
+        [t("刷新当前仓库"), "⌘R"],
+        [t("设置（语言与主题）"), "⌘,"],
+  [t("显示 / 隐藏控制台"), "⌘J"],
+        [t("在日志中聚焦搜索框"), t("⌘F（日志视图内）")],
+        [t("日志 / 文件列表上下移动"), "↑ / ↓"],
+        [t("提交 / 修订提交"), t("⌘Enter（在提交框内）")],
+        [t("关闭菜单、弹窗或筛选"), "Esc"],
       ],
     },
     {
-      title: "远程同步",
+      title: t("远程同步"),
       rows: [
-        ["获取全部远程更新", "顶部「获取」"],
-        ["拉取当前分支", "⌘T"],
-        ["推送当前分支", "⇧⌘K"],
+        [t("获取全部远程更新"), t("顶部「获取」")],
+        [t("拉取当前分支"), "⌘T"],
+        [t("推送当前分支"), "⇧⌘K"],
       ],
     },
   ];
@@ -366,8 +368,8 @@ export function ShortcutsModal({ onClose }: { onClose: () => void }) {
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal shortcuts-modal" role="dialog" aria-modal="true">
         <header className="modal-head">
-          <h3>键盘快捷键</h3>
-          <button className="icon-btn" onClick={onClose} title="关闭">
+          <h3>{t("键盘快捷键")}</h3>
+          <button className="icon-btn" onClick={onClose} title={t("关闭")}>
             <Icon name="close" size={16} />
           </button>
         </header>

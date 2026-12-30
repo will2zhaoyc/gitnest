@@ -936,10 +936,55 @@ struct DiffResult {
     raw: bool,
 }
 
-fn diff_output(repo: &str, args: &[&str]) -> Result<DiffResult, String> {
+/// A chunk is binary only if git's binary metadata marker appears before any @@ hunk header.
+/// Source lines inside hunks (starting with +, -, or space) never match this check.
+fn is_binary_chunk(chunk: &str) -> bool {
+    for line in chunk.lines() {
+        if line.starts_with("@@ ") {
+            return false;
+        }
+        if (line.starts_with("Binary files ") && line.ends_with(" differ")) || line == "GIT binary patch" {
+            return true;
+        }
+    }
+    false
+}
+
+fn process_diff_text(raw: &str, single_file: bool) -> (String, bool) {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") && !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        cur.push_str(line);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    if chunks.is_empty() {
+        return (String::new(), false);
+    }
+    if single_file {
+        if chunks.iter().any(|c| is_binary_chunk(c)) {
+            return (String::new(), true);
+        }
+        return (raw.to_string(), false);
+    }
+    let text_chunks: Vec<&str> = chunks
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|c| !is_binary_chunk(c))
+        .collect();
+    if text_chunks.is_empty() {
+        return (String::new(), true);
+    }
+    (text_chunks.concat(), false)
+}
+
+fn diff_output(repo: &str, args: &[&str], single_file: bool) -> Result<DiffResult, String> {
     let out = run_git(repo, args)?;
-    let text = truncate(&out.stdout, 700_000);
-    let binary = text.contains("Binary files ") || text.contains("GIT binary patch");
+    let (text, binary) = process_diff_text(&truncate(&out.stdout, 700_000), single_file);
     Ok(DiffResult {
         text,
         binary,
@@ -964,11 +1009,11 @@ fn get_commit_diff(
     if let Some(p0) = chosen.as_deref() {
         let mut args = vec!["diff", "--no-color", "-M", p0, &oid];
         args.extend(spec_ref);
-        diff_output(&path, &args)
+        diff_output(&path, &args, file.is_some())
     } else {
         let mut args = vec!["show", "--no-color", "-M", "--format=", "--patch", &oid];
         args.extend(spec_ref);
-        diff_output(&path, &args)
+        diff_output(&path, &args, file.is_some())
     }
 }
 
@@ -1036,8 +1081,7 @@ fn get_worktree_diff(
         run_git(&path, &["diff", "--no-color", "-M", "HEAD", "--", &spec])?
     };
     if out.ok {
-        let text = truncate(&out.stdout, 700_000);
-        let binary = text.contains("Binary files ") || text.contains("GIT binary patch");
+        let (text, binary) = process_diff_text(&truncate(&out.stdout, 700_000), true);
         return Ok(DiffResult {
             text,
             binary,
@@ -1049,9 +1093,9 @@ fn get_worktree_diff(
         // Unborn HEAD: for tracked entries diff against index, otherwise show as new.
         let fallback = run_git(&path, &["diff", "--no-color", "-M", "--", &spec])?;
         if fallback.ok && !fallback.stdout.trim().is_empty() {
-            let text = truncate(&fallback.stdout, 700_000);
+            let (text, binary) = process_diff_text(&truncate(&fallback.stdout, 700_000), true);
             return Ok(DiffResult {
-                binary: text.contains("Binary files ") || text.contains("GIT binary patch"),
+                binary,
                 text,
                 raw: false,
             });
@@ -2017,9 +2061,9 @@ fn stash_drop(path: String, index: String) -> Result<OpResult, String> {
 fn stash_diff(path: String, index: String) -> Result<DiffResult, String> {
     let out = run_git(&path, &["stash", "show", "-p", "--include-untracked", &index])?;
     if out.ok {
-        let text = truncate(&out.stdout, 700_000);
+        let (text, binary) = process_diff_text(&truncate(&out.stdout, 700_000), false);
         return Ok(DiffResult {
-            binary: text.contains("Binary files ") || text.contains("GIT binary patch"),
+            binary,
             raw: false,
             text,
         });
@@ -2028,9 +2072,9 @@ fn stash_diff(path: String, index: String) -> Result<DiffResult, String> {
     if !out2.ok {
         return Err(friendly_err(&out2));
     }
-    let text = truncate(&out2.stdout, 700_000);
+    let (text, binary) = process_diff_text(&truncate(&out2.stdout, 700_000), false);
     Ok(DiffResult {
-        binary: text.contains("Binary files ") || text.contains("GIT binary patch"),
+        binary,
         raw: false,
         text,
     })
@@ -2112,10 +2156,10 @@ async fn browse_directory(
                         panel.setAllowsMultipleSelection(false);
                         panel.setResolvesAliases(true);
                         panel.setCanCreateDirectories(true);
-                        let t = title.unwrap_or_else(|| "选择文件夹".to_string());
+                        let t = title.unwrap_or_else(|| if is_zh() { "选择文件夹".to_string() } else { "Select Folder".to_string() });
                         panel.setTitle(Some(&NSString::from_str(&t)));
                         panel.setMessage(Some(&NSString::from_str(&t)));
-                        panel.setPrompt(Some(&NSString::from_str("选择")));
+                        panel.setPrompt(Some(&NSString::from_str(if is_zh() { "选择" } else { "Choose" })));
                         if let Some(dp) = default_path {
                             let ex = expand_tilde(&dp);
                             if !ex.is_empty() {
@@ -2201,134 +2245,176 @@ fn clear_console() {
 }
 
 // ---------------------------------------------------------------------------
-// Native Chinese menu
-// ---------------------------------------------------------------------------
+// Native menu (English default, Chinese switchable)
 
-fn build_app_menu<R: tauri::Runtime>(handle: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+static APP_LANG: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn app_lang_lock() -> &'static Mutex<String> {
+    APP_LANG.get_or_init(|| Mutex::new("en".to_string()))
+}
+
+fn current_lang() -> String {
+    app_lang_lock().lock().map(|s| s.clone()).unwrap_or_else(|_| "en".to_string())
+}
+
+fn is_zh() -> bool {
+    current_lang() == "zh"
+}
+
+fn build_app_menu<R: tauri::Runtime>(handle: &AppHandle<R>, lang: &str) -> tauri::Result<Menu<R>> {
+    let zh = lang == "zh";
+    let pick = |en: &'static str, cn: &'static str| -> &'static str { if zh { cn } else { en } };
     let menu = Menu::new(handle)?;
 
     let app_menu = Submenu::new(handle, "GitNest", true)?;
-    app_menu.append(&PredefinedMenuItem::about(handle, Some("关于 GitNest"), None)?)?;
+    app_menu.append(&PredefinedMenuItem::about(
+        handle,
+        if zh { Some(pick("About GitNest", "关于 GitNest")) } else { None },
+        None,
+    )?)?;
     app_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    app_menu.append(&PredefinedMenuItem::services(handle, Some("服务"))?)?;
+    app_menu.append(&MenuItem::with_id(
+        handle,
+        "gn.settings",
+        pick("Settings…", "设置…"),
+        true,
+        Some("CmdOrCtrl+,"),
+    )?)?;
     app_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    app_menu.append(&PredefinedMenuItem::hide(handle, Some("隐藏 GitNest"))?)?;
-    app_menu.append(&PredefinedMenuItem::hide_others(handle, Some("隐藏其他"))?)?;
-    app_menu.append(&PredefinedMenuItem::show_all(handle, Some("全部显示"))?)?;
+    app_menu.append(&PredefinedMenuItem::services(
+        handle,
+        if zh { Some(pick("Services", "服务")) } else { None },
+    )?)?;
     app_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    app_menu.append(&PredefinedMenuItem::quit(handle, Some("退出 GitNest"))?)?;
+    app_menu.append(&PredefinedMenuItem::hide(
+        handle,
+        if zh { Some(pick("Hide GitNest", "隐藏 GitNest")) } else { None },
+    )?)?;
+    app_menu.append(&PredefinedMenuItem::hide_others(
+        handle,
+        if zh { Some(pick("Hide Others", "隐藏其他")) } else { None },
+    )?)?;
+    app_menu.append(&PredefinedMenuItem::show_all(
+        handle,
+        if zh { Some(pick("Show All", "全部显示")) } else { None },
+    )?)?;
+    app_menu.append(&PredefinedMenuItem::separator(handle)?)?;
+    app_menu.append(&PredefinedMenuItem::quit(
+        handle,
+        if zh { Some(pick("Quit GitNest", "退出 GitNest")) } else { None },
+    )?)?;
     menu.append(&app_menu)?;
 
-    let file_menu = Submenu::new(handle, "文件", true)?;
-    file_menu.append(&MenuItem::with_id(handle, "gn.openRepo", "打开仓库…", true, Some("CmdOrCtrl+O"))?)?;
+    let file_menu = Submenu::new(handle, pick("File", "文件"), true)?;
+    file_menu.append(&MenuItem::with_id(handle, "gn.openRepo", pick("Open Repository…", "打开仓库…"), true, Some("CmdOrCtrl+O"))?)?;
     file_menu.append(&MenuItem::with_id(
         handle,
         "gn.openRepoNewWindow",
-        "在新窗口打开仓库…",
+        pick("Open Repository in New Window…", "在新窗口打开仓库…"),
         true,
         Some("CmdOrCtrl+Shift+O"),
     )?)?;
-    file_menu.append(&MenuItem::with_id(handle, "gn.newWindow", "新建空窗口", true, Some("CmdOrCtrl+N"))?)?;
+    file_menu.append(&MenuItem::with_id(handle, "gn.newWindow", pick("New Window", "新建空窗口"), true, Some("CmdOrCtrl+N"))?)?;
     file_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    file_menu.append(&MenuItem::with_id(handle, "gn.closeTab", "关闭当前标签页", true, Some("CmdOrCtrl+W"))?)?;
+    file_menu.append(&MenuItem::with_id(handle, "gn.closeTab", pick("Close Current Tab", "关闭当前标签页"), true, Some("CmdOrCtrl+W"))?)?;
     file_menu.append(&MenuItem::with_id(
         handle,
         "gn.closeWindow",
-        "关闭窗口",
+        pick("Close Window", "关闭窗口"),
         true,
         Some("CmdOrCtrl+Shift+W"),
     )?)?;
     menu.append(&file_menu)?;
 
-    // Native predefined edit items keep ⌘C / ⌘V / ⌘X / ⌘A working in inputs, now labeled in Chinese.
-    let edit_menu = Submenu::new(handle, "编辑", true)?;
-    edit_menu.append(&PredefinedMenuItem::undo(handle, Some("撤销"))?)?;
-    edit_menu.append(&PredefinedMenuItem::redo(handle, Some("重做"))?)?;
+    let edit_menu = Submenu::new(handle, pick("Edit", "编辑"), true)?;
+    edit_menu.append(&PredefinedMenuItem::undo(handle, if zh { Some(pick("Undo", "撤销")) } else { None })?)?;
+    edit_menu.append(&PredefinedMenuItem::redo(handle, if zh { Some(pick("Redo", "重做")) } else { None })?)?;
     edit_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    edit_menu.append(&PredefinedMenuItem::cut(handle, Some("剪切"))?)?;
-    edit_menu.append(&PredefinedMenuItem::copy(handle, Some("拷贝"))?)?;
-    edit_menu.append(&PredefinedMenuItem::paste(handle, Some("粘贴"))?)?;
-    edit_menu.append(&PredefinedMenuItem::select_all(handle, Some("全选"))?)?;
+    edit_menu.append(&PredefinedMenuItem::cut(handle, if zh { Some(pick("Cut", "剪切")) } else { None })?)?;
+    edit_menu.append(&PredefinedMenuItem::copy(handle, if zh { Some(pick("Copy", "拷贝")) } else { None })?)?;
+    edit_menu.append(&PredefinedMenuItem::paste(handle, if zh { Some(pick("Paste", "粘贴")) } else { None })?)?;
+    edit_menu.append(&PredefinedMenuItem::select_all(handle, if zh { Some(pick("Select All", "全选")) } else { None })?)?;
     menu.append(&edit_menu)?;
 
-    let view_menu = Submenu::new(handle, "视图", true)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.refresh", "刷新当前仓库", true, Some("CmdOrCtrl+R"))?)?;
+    let view_menu = Submenu::new(handle, pick("View", "视图"), true)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.refresh", pick("Refresh Repository", "刷新当前仓库"), true, Some("CmdOrCtrl+R"))?)?;
     view_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.viewCommit", "提交", true, Some("CmdOrCtrl+K"))?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.viewLog", "日志", true, Some("CmdOrCtrl+9"))?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.viewBranches", "分支", true, None::<&str>)?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.viewWorktrees", "工作树", true, None::<&str>)?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.viewStashes", "储藏", true, None::<&str>)?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.viewCommit", pick("Commit", "提交"), true, Some("CmdOrCtrl+K"))?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.viewLog", pick("Log", "日志"), true, Some("CmdOrCtrl+9"))?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.viewBranches", pick("Branches", "分支"), true, None::<&str>)?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.viewWorktrees", pick("Worktrees", "工作树"), true, None::<&str>)?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.viewStashes", pick("Stashes", "储藏"), true, None::<&str>)?)?;
     view_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    view_menu.append(&MenuItem::with_id(handle, "gn.toggleConsole", "显示 / 隐藏控制台", true, Some("CmdOrCtrl+J"))?)?;
+
+    let appearance_menu = Submenu::new(handle, pick("Appearance", "外观"), true)?;
+    appearance_menu.append(&MenuItem::with_id(handle, "gn.theme.auto", pick("Auto (Follow System)", "跟随系统（自动）"), true, None::<&str>)?)?;
+    appearance_menu.append(&PredefinedMenuItem::separator(handle)?)?;
+    appearance_menu.append(&MenuItem::with_id(handle, "gn.theme.dark", "Dark", true, None::<&str>)?)?;
+    appearance_menu.append(&MenuItem::with_id(handle, "gn.theme.light", "Light", true, None::<&str>)?)?;
+    appearance_menu.append(&MenuItem::with_id(handle, "gn.theme.midnight", "Midnight", true, None::<&str>)?)?;
+    view_menu.append(&appearance_menu)?;
+
+    view_menu.append(&PredefinedMenuItem::separator(handle)?)?;
+    view_menu.append(&MenuItem::with_id(handle, "gn.toggleConsole", pick("Toggle Git Console", "显示 / 隐藏控制台"), true, Some("CmdOrCtrl+J"))?)?;
     view_menu.append(&MenuItem::with_id(
         handle,
         "gn.toggleSplit",
-        "切换单栏 / 并排差异",
+        pick("Toggle Unified / Side-by-Side Diff", "切换单栏 / 并排差异"),
         true,
         None::<&str>,
     )?)?;
     menu.append(&view_menu)?;
 
-    let remote_menu = Submenu::new(handle, "远程", true)?;
+    let remote_menu = Submenu::new(handle, pick("Remote", "远程"), true)?;
     remote_menu.append(&MenuItem::with_id(
         handle,
         "gn.fetch",
-        "获取全部远程更新",
+        pick("Fetch All Remotes", "获取全部远程更新"),
         true,
         Some("CmdOrCtrl+Alt+F"),
     )?)?;
     remote_menu.append(&MenuItem::with_id(
         handle,
         "gn.pull",
-        "拉取当前分支（合并）",
+        pick("Pull Current Branch (Merge)", "拉取当前分支（合并）"),
         true,
         Some("CmdOrCtrl+T"),
     )?)?;
-    remote_menu.append(&MenuItem::with_id(
-        handle,
-        "gn.pullRebase",
-        "拉取并变基",
-        true,
-        None::<&str>,
-    )?)?;
+    remote_menu.append(&MenuItem::with_id(handle, "gn.pullRebase", pick("Pull with Rebase", "拉取并变基"), true, None::<&str>)?)?;
     remote_menu.append(&MenuItem::with_id(
         handle,
         "gn.pullFfOnly",
-        "拉取（仅快进，不产生合并提交）",
+        pick("Pull (Fast-Forward Only)", "拉取（仅快进，不产生合并提交）"),
         true,
         None::<&str>,
     )?)?;
     remote_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    remote_menu.append(&MenuItem::with_id(
-        handle,
-        "gn.push",
-        "推送当前分支",
-        true,
-        Some("CmdOrCtrl+Shift+K"),
-    )?)?;
+    remote_menu.append(&MenuItem::with_id(handle, "gn.push", pick("Push Current Branch", "推送当前分支"), true, Some("CmdOrCtrl+Shift+K"))?)?;
     remote_menu.append(&MenuItem::with_id(
         handle,
         "gn.pushForce",
-        "安全强制推送（--force-with-lease）…",
+        pick("Safe Force Push (--force-with-lease)…", "安全强制推送（--force-with-lease）…"),
         true,
         None::<&str>,
     )?)?;
     menu.append(&remote_menu)?;
 
-    let window_menu = Submenu::new(handle, "窗口", true)?;
-    window_menu.append(&PredefinedMenuItem::minimize(handle, Some("最小化"))?)?;
-    window_menu.append(&PredefinedMenuItem::fullscreen(handle, Some("进入全屏"))?)?;
+    let window_menu = Submenu::new(handle, pick("Window", "窗口"), true)?;
+    window_menu.append(&PredefinedMenuItem::minimize(handle, if zh { Some(pick("Minimize", "最小化")) } else { None })?)?;
+    window_menu.append(&PredefinedMenuItem::fullscreen(handle, if zh { Some(pick("Toggle Full Screen", "进入全屏")) } else { None })?)?;
     window_menu.append(&PredefinedMenuItem::separator(handle)?)?;
-    window_menu.append(&PredefinedMenuItem::bring_all_to_front(handle, Some("前置全部窗口"))?)?;
+    window_menu.append(&PredefinedMenuItem::bring_all_to_front(
+        handle,
+        if zh { Some(pick("Bring All to Front", "前置全部窗口")) } else { None },
+    )?)?;
     window_menu.set_as_windows_menu_for_nsapp()?;
     menu.append(&window_menu)?;
 
-    let help_menu = Submenu::new(handle, "帮助", true)?;
+    let help_menu = Submenu::new(handle, pick("Help", "帮助"), true)?;
     help_menu.append(&MenuItem::with_id(
         handle,
         "gn.shortcuts",
-        "键盘快捷键",
+        pick("Keyboard Shortcuts", "键盘快捷键"),
         true,
         Some("CmdOrCtrl+/"),
     )?)?;
@@ -2336,6 +2422,26 @@ fn build_app_menu<R: tauri::Runtime>(handle: &AppHandle<R>) -> tauri::Result<Men
     menu.append(&help_menu)?;
 
     Ok(menu)
+}
+
+#[tauri::command]
+fn filter_existing_dirs(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|p| std::path::Path::new(p).is_dir())
+        .collect()
+}
+
+#[tauri::command]
+fn set_app_language(app: AppHandle, lang: String) -> Result<(), String> {
+    let norm = if lang == "zh" { "zh".to_string() } else { "en".to_string() };
+    if let Ok(mut g) = app_lang_lock().lock() {
+        *g = norm.clone();
+    }
+    let menu = build_app_menu(&app, &norm).map_err(|e| format!("menu: {e}"))?;
+    app.set_menu(menu).map_err(|e| format!("menu: {e}"))?;
+    let _ = app.emit("app-language-changed", norm);
+    Ok(())
 }
 
 fn main() {
@@ -2347,7 +2453,7 @@ fn main() {
             {
                 *guard = Some(app.handle().clone());
             }
-            let menu = build_app_menu(app.handle())?;
+            let menu = build_app_menu(app.handle(), &current_lang())?;
             app.set_menu(menu)?;
 
             // Command-line directory argument only applies to the initial main window.
@@ -2427,6 +2533,8 @@ fn main() {
             reveal_in_finder,
             get_console,
             clear_console,
+            set_app_language,
+            filter_existing_dirs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GitNest");

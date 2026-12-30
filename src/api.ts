@@ -245,6 +245,8 @@ export const api = {
 
   getConsole: () => invoke<ConsoleEntry[]>("get_console"),
   clearConsole: () => invoke<void>("clear_console"),
+  setAppLanguage: (lang: string) => invoke<void>("set_app_language", { lang }),
+  filterExistingDirs: (paths: string[]) => invoke<string[]>("filter_existing_dirs", { paths }),
 };
 
 export interface RepoCommandMsg {
