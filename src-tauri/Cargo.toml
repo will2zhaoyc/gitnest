@@ -1,0 +1,19 @@
+[package]
+name = "gitnest"
+version = "0.1.0"
+description = "An IntelliJ-style Git client for macOS, built with Tauri"
+authors = ["Leo"]
+edition = "2021"
+
+[[bin]]
+name = "gitnest"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
