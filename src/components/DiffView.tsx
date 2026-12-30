@@ -1,69 +1,56 @@
 import { useMemo } from "react";
-import type { DiffResult } from "../api";
+import type { DiffResult, FilePatch } from "../api";
+import { buildHunkPatch, buildSideBySide, parseDiff, type DiffLine } from "../util";
 
-interface Row {
-  kind: "meta" | "hunk" | "add" | "del" | "ctx" | "note";
-  text: string;
-  oldNo?: string;
-  newNo?: string;
-}
-
-const MAX_ROWS = 4000;
-
-function parseUnifiedDiff(text: string): Row[] {
-  const rows: Row[] = [];
-  const lines = text.split("\n");
-  let oldNo = 0;
-  let newNo = 0;
-  let inHunk = false;
-
-  for (const line of lines) {
-    if (line.startsWith("diff --git ")) {
-      inHunk = false;
-      rows.push({ kind: "meta", text: line });
-      continue;
-    }
-    const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
-    if (m) {
-      oldNo = parseInt(m[1], 10);
-      newNo = parseInt(m[2], 10);
-      inHunk = true;
-      rows.push({ kind: "hunk", text: line });
-      continue;
-    }
-    if (!inHunk) {
-      if (line.length > 0) rows.push({ kind: "meta", text: line });
-      continue;
-    }
-    if (line.startsWith("+")) {
-      rows.push({ kind: "add", text: line.slice(1), newNo: String(newNo++) });
-    } else if (line.startsWith("-")) {
-      rows.push({ kind: "del", text: line.slice(1), oldNo: String(oldNo++) });
-    } else if (line.startsWith(" ")) {
-      rows.push({ kind: "ctx", text: line.slice(1), oldNo: String(oldNo++), newNo: String(newNo++) });
-    } else if (line.startsWith("\\")) {
-      rows.push({ kind: "note", text: line });
-    } else if (line === "") {
-      // trailing newline artifact: skip
-    } else {
-      rows.push({ kind: "ctx", text: line, oldNo: String(oldNo++), newNo: String(newNo++) });
-    }
-    if (rows.length > MAX_ROWS) break;
-  }
-  return rows;
+export interface HunkActionInfo {
+  label: string;
+  danger?: boolean;
 }
 
 interface DiffViewProps {
   diff: DiffResult | null;
   loading?: boolean;
   emptyText?: string;
+  sideBySide?: boolean;
+  filePath?: string | null;
+  selectableHunks?: boolean;
+  checkedHunks?: Set<string>;
+  onToggleHunk?: (key: string) => void;
+  hunkAction?: HunkActionInfo | null;
+  onHunkAction?: (patch: FilePatch) => void;
 }
 
-export function DiffView({ diff, loading, emptyText }: DiffViewProps) {
-  const rows = useMemo(() => (diff && !diff.binary && !diff.raw ? parseUnifiedDiff(diff.text) : []), [diff]);
+function renderCellContent(l: DiffLine | null | undefined, side: "left" | "right", sideBySide: boolean) {
+  if (!l) return <span className="sbs-empty-line" />;
+  if (l.kind === "note") return l.text;
+  const sign = l.kind === "add" ? "+" : l.kind === "del" ? "-" : " ";
+  if (sideBySide) {
+    return <span className="diff-code-inner">{l.text || " "}</span>;
+  }
+  return (
+    <>
+      <span className="diff-sign">{sign}</span>
+      <span className="diff-code-inner">{l.text || " "}</span>
+    </>
+  );
+}
+
+export function DiffView({
+  diff,
+  loading,
+  emptyText,
+  sideBySide = false,
+  filePath,
+  selectableHunks = false,
+  checkedHunks,
+  onToggleHunk,
+  hunkAction,
+  onHunkAction,
+}: DiffViewProps) {
+  const parsed = useMemo(() => (diff && !diff.binary && !diff.raw ? parseDiff(diff.text) : null), [diff]);
 
   if (loading) {
-    return <div className="diff-empty">正在加载 diff…</div>;
+    return <div className="diff-empty">正在加载差异…</div>;
   }
   if (!diff) {
     return <div className="diff-empty">{emptyText ?? "选择一项以查看差异"}</div>;
@@ -72,16 +59,12 @@ export function DiffView({ diff, loading, emptyText }: DiffViewProps) {
     return <div className="diff-empty">二进制文件，无法显示文本差异</div>;
   }
   if (diff.raw) {
-    const lines = diff.text.split("\n");
     return (
       <div className="diff-scroll raw">
         <pre className="raw-content">
-          {lines.map((l, i) => {
+          {diff.text.split("\n").map((l, i) => {
             const marker =
-              l.startsWith("<<<<<<<") ||
-              l.startsWith("=======") ||
-              l.startsWith(">>>>>>>") ||
-              l.startsWith("|||||||");
+              l.startsWith("<<<<<<<") || l.startsWith("=======") || l.startsWith(">>>>>>>") || l.startsWith("|||||||");
             return (
               <div key={i} className={marker ? "raw-line raw-marker" : "raw-line"}>
                 {l || " "}
@@ -92,52 +75,140 @@ export function DiffView({ diff, loading, emptyText }: DiffViewProps) {
       </div>
     );
   }
-  if (!diff.text.trim()) {
-    return <div className="diff-empty">{emptyText ?? "没有差异"}</div>;
+  if (!parsed || parsed.sections.length === 0 || parsed.sections.every((s) => s.hunks.length === 0)) {
+    return <div className="diff-empty">{emptyText ?? "当前文件没有文本差异（可能仅有权限或模式变更）"}</div>;
   }
+
+  const multi = parsed.sections.length > 1;
 
   return (
     <div className="diff-scroll">
-      <table className="diff-table">
-        <tbody>
-          {rows.map((r, i) => {
-            if (r.kind === "meta") {
-              return (
-                <tr key={i} className="diff-meta">
-                  <td colSpan={3}>{r.text}</td>
-                </tr>
-              );
-            }
-            if (r.kind === "hunk") {
-              return (
-                <tr key={i} className="diff-hunk">
-                  <td colSpan={3}>{r.text}</td>
-                </tr>
-              );
-            }
-            if (r.kind === "note") {
+      {parsed.sections.map((sec, si) => {
+        const newLine = sec.preamble.find((l) => l.startsWith("+++ "));
+        const fileLabel = newLine ? newLine.slice(4).replace(/^b\//, "") : `差异 ${si + 1}`;
+        return (
+          <div className="diff-section" key={si}>
+            {multi && <div className="diff-section-title">{fileLabel}</div>}
+            <table className={`diff-table ${sideBySide ? "sbs" : "unified"}`}>
+              <tbody>
+                {sec.hunks.map((h, hi) => {
+                  const key = `${si}:${hi}`;
+                  const checked = checkedHunks?.has(key) ?? false;
+                  return (
+                    <HunkRows
+                      key={key}
+                      hunk={h}
+                      sideBySide={sideBySide}
+                      checkbox={
+                        selectableHunks && !parsed.truncated ? (
+                          <input
+                            type="checkbox"
+                            className="checkbox hunk-checkbox"
+                            checked={checked}
+                            title="勾选此差异块参与部分提交"
+                            onChange={() => onToggleHunk?.(key)}
+                          />
+                        ) : null
+                      }
+                      action={
+                        hunkAction && onHunkAction && filePath && !parsed.truncated ? (
+                          <button
+                            className={`hunk-action-btn ${hunkAction.danger ? "danger" : ""}`}
+                            onClick={() => onHunkAction({ file: filePath, patch: buildHunkPatch(sec, [hi]) })}
+                          >
+                            {hunkAction.label}
+                          </button>
+                        ) : null
+                      }
+                    />
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        );
+      })}
+      {parsed.truncated && <div className="diff-truncated">差异过大，仅显示前 5000 行；超大差异请按整个文件操作</div>}
+    </div>
+  );
+}
+
+function HunkRows({
+  hunk,
+  sideBySide,
+  checkbox,
+  action,
+}: {
+  hunk: { header: string; lines: DiffLine[] };
+  sideBySide: boolean;
+  checkbox?: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  const rows = useMemo(() => (sideBySide ? buildSideBySide(hunk) : null), [hunk, sideBySide]);
+  const hunkRange = hunk.header.replace(/^(@@ .*? @@)(.*)$/, "$1");
+
+  return (
+    <>
+      <tr className="diff-hunk">
+        <td colSpan={sideBySide ? 4 : 4}>
+          <div className="hunk-bar">
+            <div className="hunk-bar-left">
+              {checkbox}
+              <span className="hunk-range">{hunkRange}</span>
+            </div>
+            {action && <div className="hunk-bar-action">{action}</div>}
+          </div>
+        </td>
+      </tr>
+      {sideBySide && rows
+        ? rows.map((r, i) => {
+            if (r.left?.kind === "note") {
               return (
                 <tr key={i} className="diff-note">
-                  <td colSpan={3}>{r.text}</td>
+                  <td colSpan={4}>{r.left.text}</td>
                 </tr>
               );
             }
-            const cls = r.kind === "add" ? "diff-add" : r.kind === "del" ? "diff-del" : "diff-ctx";
-            const sign = r.kind === "add" ? "+" : r.kind === "del" ? "-" : " ";
+            const lKind = r.left ? r.left.kind : "blank";
+            const rKind = r.right ? r.right.kind : "blank";
+            const lCls = lKind === "del" ? "diff-del" : lKind === "add" ? "diff-add" : "diff-ctx";
+            const rCls = rKind === "del" ? "diff-del" : rKind === "add" ? "diff-add" : "diff-ctx";
+            return (
+              <tr key={i} className="sbs-row">
+                <td className={`diff-num ${lKind === "blank" ? "sbs-blank" : lCls}`}>
+                  {r.left?.oldNo ?? ""}
+                </td>
+                <td className={`diff-code sbs-code ${lKind === "blank" ? "sbs-blank" : lCls}`}>
+                  {renderCellContent(r.left, "left", true)}
+                </td>
+                <td className={`diff-num ${rKind === "blank" ? "sbs-blank" : rCls}`}>
+                  {r.right?.newNo ?? ""}
+                </td>
+                <td className={`diff-code sbs-code ${rKind === "blank" ? "sbs-blank" : rCls}`}>
+                  {renderCellContent(r.right, "right", true)}
+                </td>
+              </tr>
+            );
+          })
+        : hunk.lines.map((l, i) => {
+            if (l.kind === "note") {
+              return (
+                <tr key={i} className="diff-note">
+                  <td colSpan={4}>{l.text}</td>
+                </tr>
+              );
+            }
+            const cls = l.kind === "add" ? "diff-add" : l.kind === "del" ? "diff-del" : "diff-ctx";
             return (
               <tr key={i} className={cls}>
-                <td className="diff-num">{r.oldNo ?? ""}</td>
-                <td className="diff-num">{r.newNo ?? ""}</td>
-                <td className="diff-code">
-                  <span className="diff-sign">{sign}</span>
-                  <span>{r.text}</span>
+                <td className="diff-num">{l.oldNo ?? ""}</td>
+                <td className="diff-num">{l.newNo ?? ""}</td>
+                <td className="diff-code" colSpan={2}>
+                  {renderCellContent(l, "left", false)}
                 </td>
               </tr>
             );
           })}
-        </tbody>
-      </table>
-      {rows.length >= MAX_ROWS && <div className="diff-truncated">差异过大，仅显示前 {MAX_ROWS} 行</div>}
-    </div>
+    </>
   );
 }

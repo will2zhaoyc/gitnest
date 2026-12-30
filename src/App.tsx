@@ -1,1521 +1,1209 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
-import appIcon from "../app-icon.png";
 import {
   api,
-  type BranchInfo,
+  sendRepoCommand,
   type BranchList,
-  type CommitDetail,
-  type CommitItem,
-  type CommitFile,
   type ConsoleEntry,
-  type DiffResult,
-  type LogResult,
-  type OpResult,
   type RepoInfo,
-  type StashItem,
-  type StatusEntry,
-  type StatusResult,
+  type RepoSummary,
 } from "./api";
-import { DiffView } from "./components/DiffView";
-import { GraphCell, GRAPH_ROW_H, graphCellWidth } from "./components/GraphCell";
 import { Icon, type IconName } from "./components/Icon";
-import { PromptModal } from "./components/PromptModal";
-import { ConflictModal } from "./components/ConflictModal";
-import { firstLine, fullTime, operationLabel, splitPath, statusLetter, timeAgo } from "./util";
+import { RepoWorkspace, type ViewKey } from "./components/RepoWorkspace";
+import { ContextMenu, type MenuItem } from "./components/ContextMenu";
+import { ShortcutsModal } from "./components/Modals";
+import { OpenRepoModal } from "./components/OpenRepoModal";
+import { Splitter, useStoredSize } from "./components/Splitter";
+import { ToastContext, type ToastKind } from "./toast";
+import { cleanErrorText, operationLabel } from "./util";
 
-type View = "log" | "commit" | "branches" | "stashes";
-
-interface MenuItem {
-  label?: string;
-  danger?: boolean;
-  separator?: boolean;
-  action?: () => void;
+interface RecentItem {
+  root: string;
+  name: string;
+  ts: number;
 }
 
-interface PromptConfig {
-  title: string;
-  label?: string;
-  initial?: string;
-  placeholder?: string;
-  confirmLabel?: string;
-  allowEmpty?: boolean;
-  onSubmit: (value: string) => void;
-}
-
-interface ToastState {
+interface ToastMsg {
   id: number;
   text: string;
-  kind: "info" | "ok" | "error";
+  kind: ToastKind;
 }
 
-const RECENT_KEY = "gitnest.recentRepos";
+const RECENT_KEY = "gitnest.recent";
+const SESSION_TABS_KEY = "gitnest.tabs.session";
+const MAIN_TABS_KEY = "gitnest.mainTabs";
 
-function loadRecent(): string[] {
+function loadRecent(): RecentItem[] {
   try {
     const raw = localStorage.getItem(RECENT_KEY);
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return arr.filter((x) => x && typeof x.root === "string");
+    }
   } catch {
-    return [];
+    /* ignore */
   }
+  return [];
 }
 
-async function confirmAsk(text: string, title: string): Promise<boolean> {
+function pushRecent(list: RecentItem[], root: string, name: string): RecentItem[] {
+  const next = [{ root, name, ts: Date.now() }, ...list.filter((x) => x.root !== root)].slice(0, 10);
   try {
-    return await ask(text, { title, kind: "warning" });
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
   } catch {
-    return false;
+    /* ignore */
   }
+  return next;
+}
+
+function removeRecent(list: RecentItem[], root: string): RecentItem[] {
+  const next = list.filter((x) => x.root !== root);
+  try {
+    localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+  } catch {
+    /* ignore */
+  }
+  return next;
+}
+
+function readInitialSessionTabs(): { tabs: string[]; active: string | null } | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_TABS_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (data && Array.isArray(data.tabs) && data.tabs.every((t: unknown) => typeof t === "string")) {
+      return { tabs: data.tabs, active: typeof data.active === "string" ? data.active : data.tabs[0] ?? null };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function shortRepoLabel(root: string, name?: string): string {
+  if (name && name !== root) return name;
+  return root.replace(/\/+$/, "").split("/").pop() || root;
+}
+
+function shortenPath(p: string): string {
+  return p.replace(/^\/Users\/[^/]+/, "~");
+}
+
+function consoleTime(sec: number): string {
+  const d = new Date(sec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 export default function App() {
-  const [repo, setRepo] = useState<RepoInfo | null>(null);
-  const [status, setStatus] = useState<StatusResult | null>(null);
-  const [branches, setBranches] = useState<BranchList | null>(null);
-  const [stashes, setStashes] = useState<StashItem[]>([]);
+  const windowLabel = useMemo(() => getCurrentWindow().label, []);
+  const initialSession = useMemo(() => readInitialSessionTabs(), []);
 
-  const [logData, setLogData] = useState<LogResult | null>(null);
-  const [logLimit, setLogLimit] = useState(200);
-  const [logLoading, setLogLoading] = useState(false);
+  const [tabs, setTabs] = useState<string[]>(initialSession?.tabs ?? []);
+  const [activeRoot, setActiveRoot] = useState<string | null>(
+    initialSession?.active && initialSession.tabs.includes(initialSession.active)
+      ? initialSession.active
+      : initialSession?.tabs[0] ?? null
+  );
+  const [summaries, setSummaries] = useState<Record<string, RepoSummary>>({});
+  const [repoNames, setRepoNames] = useState<Record<string, string>>({});
+  const [recent, setRecent] = useState<RecentItem[]>(() => loadRecent());
 
-  const [view, setView] = useState<View>("log");
-  const [tick, setTick] = useState(0);
-  const [filter, setFilter] = useState("");
-
-  // commit log selection
-  const [selectedOid, setSelectedOid] = useState<string | null>(null);
-  const [commitDetail, setCommitDetail] = useState<CommitDetail | null>(null);
-  const [selectedCommitFile, setSelectedCommitFile] = useState<string | null>(null);
-  const [commitDiff, setCommitDiff] = useState<DiffResult | null>(null);
-
-  // commit view
-  const [unchecked, setUnchecked] = useState<Set<string>>(new Set());
-  const [selectedChange, setSelectedChange] = useState<string | null>(null);
-  const [workDiff, setWorkDiff] = useState<DiffResult | null>(null);
-  const [commitMessage, setCommitMessage] = useState("");
-  const [amend, setAmend] = useState(false);
-  const [committing, setCommitting] = useState(false);
-
-  // stash view
-  const [selectedStash, setSelectedStash] = useState<string | null>(null);
-  const [stashDiffData, setStashDiffData] = useState<DiffResult | null>(null);
-
-  // diff loading is shared between views; switching view cancels stale updates via effect cleanup
-  const [diffLoading, setDiffLoading] = useState(false);
-
-  // ui
-  const [busy, setBusy] = useState(false);
-  const [toast, setToast] = useState<ToastState | null>(null);
   const [consoleOpen, setConsoleOpen] = useState(false);
   const [consoleEntries, setConsoleEntries] = useState<ConsoleEntry[]>([]);
-  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
-  const [prompt, setPrompt] = useState<PromptConfig | null>(null);
-  const [conflictFile, setConflictFile] = useState<string | null>(null);
-  const [repoMenuOpen, setRepoMenuOpen] = useState(false);
-  const [recent, setRecent] = useState<string[]>(loadRecent);
+  const [consoleOnlyRepo, setConsoleOnlyRepo] = useState(true);
+  const [consoleSearch, setConsoleSearch] = useState("");
+  const [expandedCmds, setExpandedCmds] = useState<Set<number>>(new Set());
+  const [consoleH, setConsoleH] = useStoredSize("gitnest.sz.consoleH", 200, 100, 600);
 
-  const toastTimer = useRef<number | null>(null);
-  const root = repo?.root ?? null;
-
-  function showToast(text: string, kind: "info" | "ok" | "error" = "info") {
-    setToast({ id: Date.now(), text, kind });
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), kind === "error" ? 8000 : 3500);
-  }
-
-  function refresh() {
-    setTick((t) => t + 1);
-  }
-
-  function saveRecent(list: string[]) {
-    setRecent(list);
+  const [sideBySide, setSideBySide] = useState(() => {
     try {
-      localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+      return localStorage.getItem("gitnest.sideBySide") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [openRepoTarget, setOpenRepoTarget] = useState<"current" | "new" | null>(null);
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
+  const [toasts, setToasts] = useState<ToastMsg[]>([]);
+  const [branchDropdownOpen, setBranchDropdownOpen] = useState(false);
+  const [branchDropdownData, setBranchDropdownData] = useState<BranchList | null>(null);
+  const [branchDropdownSearch, setBranchDropdownSearch] = useState("");
+  const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const dragTabRoot = useRef<string | null>(null);
+  const initRan = useRef(false);
+  const consoleScrollRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const activeRootRef = useRef(activeRoot);
+  activeRootRef.current = activeRoot;
+
+  const showToast = useCallback((text: string, kind: ToastKind = "info") => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev.slice(-2), { id, text, kind }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, kind === "error" ? 6000 : 3600);
+  }, []);
+
+  const onSummary = useCallback((s: RepoSummary) => {
+    setSummaries((prev) => {
+      const old = prev[s.root];
+      if (
+        old &&
+        old.branch === s.branch &&
+        old.detached === s.detached &&
+        old.changes === s.changes &&
+        old.ahead === s.ahead &&
+        old.behind === s.behind &&
+        old.operation === s.operation &&
+        old.view === s.view &&
+        old.stashCount === s.stashCount &&
+        old.worktreeCount === s.worktreeCount
+      ) {
+        return prev;
+      }
+      return { ...prev, [s.root]: s };
+    });
+  }, []);
+
+  // Persist tabs per window
+  useEffect(() => {
+    try {
+      const payload = JSON.stringify({ tabs, active: activeRoot });
+      sessionStorage.setItem(SESSION_TABS_KEY, payload);
+      if (windowLabel === "main") localStorage.setItem(MAIN_TABS_KEY, payload);
     } catch {
       /* ignore */
     }
-  }
+  }, [tabs, activeRoot, windowLabel]);
 
-  function removeRecent(p: string) {
-    saveRecent(recent.filter((x) => x !== p));
-  }
-
-  async function openRepoPath(p: string) {
-    try {
-      const info = await api.openRepo(p);
-      setRepo(info);
-      setStatus(null);
-      setBranches(null);
-      setStashes([]);
-      setLogData(null);
-      setLogLimit(200);
-      setSelectedOid(null);
-      setCommitDetail(null);
-      setSelectedCommitFile(null);
-      setCommitDiff(null);
-      setUnchecked(new Set());
-      setSelectedChange(null);
-      setWorkDiff(null);
-      setCommitMessage("");
-      setAmend(false);
-      setFilter("");
-      setSelectedStash(null);
-      setStashDiffData(null);
-      setView("log");
-      setRepoMenuOpen(false);
-      const next = [info.root, ...recent.filter((x) => x !== info.root)].slice(0, 8);
-      saveRecent(next);
-      setTick((t) => t + 1);
-    } catch (e) {
-      showToast(typeof e === "string" ? e : String(e), "error");
-    }
-  }
-
-  async function pickFolder() {
-    setRepoMenuOpen(false);
-    try {
-      const selected = await openDialog({ directory: true, multiple: false, title: "选择 Git 仓库" });
-      if (typeof selected === "string" && selected) await openRepoPath(selected);
-    } catch (e) {
-      showToast(String(e), "error");
-    }
-  }
-
-  async function runOp(fn: () => Promise<OpResult>, okText: string): Promise<OpResult | null> {
-    setBusy(true);
-    try {
-      const res = await fn();
-      if (res.success) {
-        const detail = firstLine(res.output);
-        showToast(detail ? `${okText} · ${detail}` : okText, "ok");
-      } else {
-        showToast(res.output.trim() || `${okText}失败`, "error");
+  const openInCurrentWindow = useCallback(
+    async (path: string) => {
+      try {
+        const info: RepoInfo = await api.openRepo(path);
+        setRepoNames((prev) => ({ ...prev, [info.root]: info.name }));
+        setRecent((prev) => pushRecent(prev, info.root, info.name));
+        setTabs((prev) => (prev.includes(info.root) ? prev : [...prev, info.root]));
+        setActiveRoot(info.root);
+        if (path !== info.root) {
+          sendRepoCommand({ root: info.root, action: "refresh" });
+        }
+      } catch (e) {
+        showToast(cleanErrorText(e, "无法打开仓库"), "error");
       }
-      refresh();
-      return res;
-    } catch (e) {
-      showToast(typeof e === "string" ? e : String(e), "error");
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  }
+    },
+    [showToast]
+  );
 
-  async function doFetch() {
-    if (!root) return;
-    await runOp(() => api.fetchRepo(root), "Fetch 完成");
-  }
-
-  async function doPull() {
-    if (!root) return;
-    await runOp(() => api.pullRepo(root), "Pull 完成");
-  }
-
-  async function doPush() {
-    if (!root) return;
-    await runOp(() => api.pushRepo(root), "Push 完成");
-  }
-
-  async function loadMore() {
-    if (!root || !logData?.hasMore || logLoading) return;
-    setLogLoading(true);
-    try {
-      const res = await api.getLog(root, logLimit + 200);
-      setLogData(res);
-      setLogLimit((l) => l + 200);
-    } catch (e) {
-      showToast(String(e), "error");
-    } finally {
-      setLogLoading(false);
-    }
-  }
-
-  function toggleChecked(path: string) {
-    setUnchecked((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  }
-
-  function toggleAll(selectable: StatusEntry[]) {
-    setUnchecked((prev) => {
-      const allChecked = selectable.every((e) => !prev.has(e.path));
-      if (allChecked) {
-        const next = new Set(prev);
-        selectable.forEach((e) => next.add(e.path));
-        return next;
+  const openInNewWindow = useCallback(
+    async (path: string) => {
+      try {
+        await api.openWindow(path ? [path] : []);
+      } catch (e) {
+        showToast(`新建窗口失败：${e instanceof Error ? e.message : String(e)}`, "error");
       }
-      const next = new Set(prev);
-      selectable.forEach((e) => next.delete(e.path));
-      return next;
-    });
-  }
+    },
+    [showToast]
+  );
 
-  async function doCommit(andPush: boolean) {
-    if (!root || !status || committing) return;
-    const selectable = status.entries.filter((e) => e.kind !== "conflict");
-    const files = selectable.filter((e) => !unchecked.has(e.path)).map((e) => e.path);
-    const conflicts = status.entries.filter((e) => e.conflict).length;
-    if (!commitMessage.trim() && !amend) {
-      showToast("请输入提交信息", "error");
-      return;
-    }
-    if (conflicts > 0) {
-      showToast(`还有 ${conflicts} 个冲突文件未解决，请先在合并工具中处理`, "error");
-      return;
-    }
-    if (files.length === 0 && !amend) {
-      showToast("请至少勾选一个要提交的文件", "error");
-      return;
-    }
-    setCommitting(true);
-    try {
-      const res = await api.commit(root, commitMessage, files, amend);
-      if (!res.success) {
-        showToast(res.output.trim() || "提交失败", "error");
+  const pickRepoFolder = useCallback((targetWindow: "current" | "new") => {
+    setOpenRepoTarget(targetWindow);
+  }, []);
+
+  // Initial repos: session tabs already restored synchronously; else consume pending repos; else main window localStorage
+  useEffect(() => {
+    if (initRan.current) return;
+    initRan.current = true;
+    void (async () => {
+      if (initialSession && initialSession.tabs.length > 0) {
+        // Restore repo display names for restored tabs in background
+        for (const r of initialSession.tabs) {
+          api
+            .openRepo(r)
+            .then((info) => {
+              setRepoNames((prev) => ({ ...prev, [info.root]: info.name }));
+            })
+            .catch(() => {});
+        }
         return;
       }
-      const summary = firstLine(res.output);
-      showToast(summary ? `提交成功 · ${summary}` : "提交成功", "ok");
-      setCommitMessage("");
-      setAmend(false);
-      setUnchecked(new Set());
-      if (andPush) {
-        try {
-          const pushRes = await api.pushRepo(root);
-          if (pushRes.success) showToast("已提交并推送", "ok");
-          else showToast(pushRes.output.trim() || "推送失败", "error");
-        } catch (e) {
-          showToast(String(e), "error");
-        }
-      }
-      refresh();
-    } catch (e) {
-      showToast(typeof e === "string" ? e : String(e), "error");
-    } finally {
-      setCommitting(false);
-    }
-  }
-
-  function toggleAmend(next: boolean) {
-    setAmend(next);
-    if (next && !commitMessage.trim() && repo?.head) {
-      api
-        .getCommitDetail(repo.root, repo.head)
-        .then((d) => setCommitMessage(d.body ? `${d.subject}\n\n${d.body}` : d.subject))
-        .catch(() => {});
-    }
-  }
-
-  function openConflict(file: string) {
-    setConflictFile(file);
-  }
-
-  function promptNewBranch(start: string | null = null) {
-    if (!root) return;
-    setPrompt({
-      title: "新建分支",
-      label: start ? `基于提交 ${start.slice(0, 7)} 创建并检出` : "分支名称",
-      placeholder: "例如：feature/login",
-      confirmLabel: "创建并检出",
-      onSubmit: (name) => {
-        setPrompt(null);
-        void runOp(() => api.createBranch(root, name, start, true), `已创建分支 ${name}`);
-      },
-    });
-  }
-
-  function promptNewTag(oid: string | null = null) {
-    if (!root) return;
-    setPrompt({
-      title: "新建标签",
-      label: oid ? `标记提交 ${oid.slice(0, 7)}` : "标签名称",
-      placeholder: "例如：v1.0.0",
-      confirmLabel: "创建标签",
-      onSubmit: (name) => {
-        setPrompt(null);
-        void runOp(() => api.createTag(root, name, oid), `已创建标签 ${name}`);
-      },
-    });
-  }
-
-  function promptStash() {
-    if (!root) return;
-    setPrompt({
-      title: "贮藏当前更改",
-      label: "说明（可选）",
-      placeholder: "留空则使用默认说明",
-      confirmLabel: "贮藏",
-      allowEmpty: true,
-      onSubmit: (msg) => {
-        setPrompt(null);
-        void runOp(() => api.stashSave(root, msg || null), "已贮藏当前更改");
-      },
-    });
-  }
-
-  async function doCheckout(name: string) {
-    if (!root) return;
-    await runOp(() => api.checkoutBranch(root, name), `已切换到 ${name}`);
-  }
-
-  async function doMerge(name: string) {
-    if (!root) return;
-    const ok = await confirmAsk(`把 ${name} 合并到当前分支？`, "合并分支");
-    if (ok) await runOp(() => api.mergeBranch(root, name), `已合并 ${name}`);
-  }
-
-  async function doRebase(name: string) {
-    if (!root) return;
-    const ok = await confirmAsk(`将当前分支变基到 ${name}？`, "变基");
-    if (ok) await runOp(() => api.rebaseBranch(root, name), `已变基到 ${name}`);
-  }
-
-  async function doDeleteBranch(name: string) {
-    if (!root) return;
-    const ok = await confirmAsk(`删除本地分支 ${name}？`, "删除分支");
-    if (!ok) return;
-    const res = await runOp(() => api.deleteBranch(root, name, false), `已删除分支 ${name}`);
-    if (res && !res.success && /not fully merged|not merged|未合并/i.test(res.output)) {
-      const force = await confirmAsk(`分支 ${name} 尚未完全合并，仍要强制删除？`, "强制删除分支");
-      if (force) await runOp(() => api.deleteBranch(root, name, true), `已强制删除分支 ${name}`);
-    }
-  }
-
-  async function doCheckoutRemote(b: BranchInfo) {
-    if (!root) return;
-    const localName = b.name.includes("/") ? b.name.slice(b.name.indexOf("/") + 1) : b.name;
-    const ok = await confirmAsk(`基于 ${b.name} 创建并检出本地分支 ${localName}？`, "检出远程分支");
-    if (ok) await runOp(() => api.createBranch(root, localName, b.name, true), `已检出 ${localName}`);
-  }
-
-  async function doCherryPick(c: CommitItem) {
-    if (!root) return;
-    const ok = await confirmAsk(`把提交 ${c.short}（${c.subject}）cherry-pick 到当前分支？`, "Cherry-Pick");
-    if (ok) await runOp(() => api.cherryPick(root, c.oid), "Cherry-Pick 完成");
-  }
-
-  async function doRevert(c: CommitItem) {
-    if (!root) return;
-    const ok = await confirmAsk(`Revert 提交 ${c.short}（${c.subject}）？将生成一个反向提交。`, "Revert 提交");
-    if (ok) await runOp(() => api.revertCommit(root, c.oid), "Revert 完成");
-  }
-
-  async function doReset(c: CommitItem) {
-    if (!root) return;
-    const ok = await confirmAsk(
-      `将当前分支重置到 ${c.short}（${c.subject}）？\n使用 --mixed：工作区更改会保留，已暂存内容会被取消。`,
-      "重置当前分支"
-    );
-    if (ok) await runOp(() => api.resetTo(root, c.oid, "mixed"), "已重置当前分支");
-  }
-
-  async function doContinueOp() {
-    if (!root) return;
-    await runOp(() => api.continueOperation(root), "操作已继续");
-  }
-
-  async function doAbortOp() {
-    if (!root) return;
-    const ok = await confirmAsk("中止当前进行中的 Git 操作？", "中止操作");
-    if (ok) await runOp(() => api.abortOperation(root), "已中止操作");
-  }
-
-  async function doStashPop(s: StashItem) {
-    if (!root) return;
-    await runOp(() => api.stashPop(root, s.index), "已应用并弹出贮藏");
-  }
-
-  async function doStashDrop(s: StashItem) {
-    if (!root) return;
-    const ok = await confirmAsk(`删除贮藏 ${s.index}？此操作不可恢复。`, "删除贮藏");
-    if (ok) await runOp(() => api.stashDrop(root, s.index), "已删除贮藏");
-  }
-
-  function openCommitMenu(e: React.MouseEvent, c: CommitItem) {
-    e.preventDefault();
-    e.stopPropagation();
-    setSelectedOid(c.oid);
-    setMenu({
-      x: e.clientX,
-      y: e.clientY,
-      items: [
-        { label: "从此提交新建分支…", action: () => promptNewBranch(c.oid) },
-        { label: "在此提交打标签…", action: () => promptNewTag(c.oid) },
-        { separator: true },
-        { label: "Cherry-Pick 到当前分支", action: () => void doCherryPick(c) },
-        { label: "Revert 此提交", action: () => void doRevert(c) },
-        { label: "重置当前分支到此提交 (mixed)", danger: true, action: () => void doReset(c) },
-        { separator: true },
-        {
-          label: "复制完整哈希",
-          action: () => {
-            navigator.clipboard
-              .writeText(c.oid)
-              .then(() => showToast("已复制完整哈希", "ok"))
-              .catch(() => showToast("复制失败", "error"));
-          },
-        },
-      ],
-    });
-  }
-
-  // ------------------------------------------------------------------ effects
-
-  // main data refresh
-  useEffect(() => {
-    if (!root) return;
-    let cancelled = false;
-    (async () => {
       try {
-        const [st, br, sts, lg] = await Promise.all([
-          api.getStatus(root),
-          api.getBranches(root),
-          api.stashList(root),
-          api.getLog(root, logLimit),
-        ]);
-        if (cancelled) return;
-        setStatus(st);
-        setBranches(br);
-        setStashes(sts);
-        setLogData(lg);
-        setRepo((prev) =>
-          prev && prev.root === root
-            ? { ...prev, branch: st.branch, head: st.head, detached: st.detached, operation: st.operation }
-            : prev
-        );
-        setUnchecked((prev) => {
-          const valid = new Set(st.entries.map((e) => e.path));
-          let changed = false;
-          const next = new Set<string>();
-          prev.forEach((p) => {
-            if (valid.has(p)) next.add(p);
-            else changed = true;
-          });
-          return changed ? next : prev;
-        });
-        setSelectedOid((prev) => (prev && lg.commits.some((c) => c.oid === prev) ? prev : lg.commits[0]?.oid ?? null));
-        setSelectedChange((prev) => (prev && st.entries.some((e) => e.path === prev) ? prev : null));
-        setSelectedStash((prev) => (prev && sts.some((s) => s.index === prev) ? prev : null));
-        setLogLoading(false);
-      } catch (e) {
-        if (!cancelled) {
-          setLogLoading(false);
-          showToast(typeof e === "string" ? e : String(e), "error");
+        const pending = await api.initialRepos();
+        if (pending.length > 0) {
+          for (const p of pending) {
+            await openInCurrentWindow(p);
+          }
+          return;
+        }
+      } catch {
+        /* ignore */
+      }
+      if (windowLabel === "main") {
+        try {
+          const raw = localStorage.getItem(MAIN_TABS_KEY);
+          if (raw) {
+            const saved = JSON.parse(raw);
+            const savedTabs: string[] = Array.isArray(saved?.tabs) ? saved.tabs : [];
+            const validRoots: string[] = [];
+            for (const p of savedTabs) {
+              try {
+                const info = await api.openRepo(p);
+                validRoots.push(info.root);
+                setRepoNames((prev) => ({ ...prev, [info.root]: info.name }));
+              } catch {
+                /* skip missing repo */
+              }
+            }
+            if (validRoots.length > 0) {
+              setTabs(validRoots);
+              const preferred = typeof saved.active === "string" && validRoots.includes(saved.active) ? saved.active : validRoots[0];
+              setActiveRoot(preferred);
+            }
+          }
+        } catch {
+          /* ignore */
         }
       }
     })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, tick]);
+  }, [initialSession, openInCurrentWindow, windowLabel]);
 
-  // commit detail
+  // Sync recent list across windows
   useEffect(() => {
-    if (!root || !selectedOid) {
-      setCommitDetail(null);
-      return;
-    }
-    let cancelled = false;
-    api
-      .getCommitDetail(root, selectedOid)
-      .then((d) => {
-        if (cancelled) return;
-        setCommitDetail(d);
-        setSelectedCommitFile((prev) =>
-          prev && d.files.some((f) => f.path === prev) ? prev : d.files[0]?.path ?? null
-        );
-      })
-      .catch((e) => {
-        if (!cancelled) showToast(typeof e === "string" ? e : String(e), "error");
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === RECENT_KEY) setRecent(loadRecent());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  // Update native window title (visible in macOS Window menu / Mission Control)
+  useEffect(() => {
+    const name = activeRoot ? shortRepoLabel(activeRoot, repoNames[activeRoot]) : null;
+    const title = name ? `${name} — GitNest` : "GitNest";
+    getCurrentWindow().setTitle(title).catch(() => {});
+  }, [activeRoot, repoNames]);
+
+  const closeTab = useCallback((root: string) => {
+    setTabs((prev) => {
+      const idx = prev.indexOf(root);
+      const next = prev.filter((r) => r !== root);
+      setActiveRoot((cur) => {
+        if (cur !== root) return cur;
+        if (next.length === 0) return null;
+        const fallback = next[Math.min(idx, next.length - 1)] ?? next[next.length - 1];
+        return fallback;
       });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, selectedOid, tick]);
+      return next;
+    });
+  }, []);
 
-  // commit diff
-  useEffect(() => {
-    if (!root || !selectedOid || !selectedCommitFile) {
-      setCommitDiff(null);
+  const toggleSideBySide = useCallback(() => {
+    setSideBySide((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("gitnest.sideBySide", next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  }, []);
+
+  const switchTabRelative = useCallback((delta: number) => {
+    const cur = activeRootRef.current;
+    const list = tabsRef.current;
+    if (list.length === 0) return;
+    if (!cur) {
+      setActiveRoot(list[0]);
       return;
     }
-    let cancelled = false;
-    setDiffLoading(true);
-    api
-      .getCommitDiff(root, selectedOid, selectedCommitFile)
-      .then((df) => {
-        if (!cancelled) setCommitDiff(df);
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setCommitDiff(null);
-          showToast(typeof e === "string" ? e : String(e), "error");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setDiffLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, selectedOid, selectedCommitFile, tick]);
+    const idx = list.indexOf(cur);
+    if (idx < 0) return;
+    const nextIdx = (idx + delta + list.length) % list.length;
+    setActiveRoot(list[nextIdx]);
+  }, []);
 
-  // worktree diff (commit view)
-  useEffect(() => {
-    if (!root || view !== "commit" || !selectedChange) {
-      setWorkDiff(null);
-      return;
-    }
-    const entry = status?.entries.find((e) => e.path === selectedChange);
-    if (!entry) {
-      setWorkDiff(null);
-      return;
-    }
-    let cancelled = false;
-    setDiffLoading(true);
-    api
-      .getWorktreeDiff(root, entry.path, entry.kind === "untracked", entry.conflict)
-      .then((df) => {
-        if (!cancelled) setWorkDiff(df);
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setWorkDiff(null);
-          showToast(typeof e === "string" ? e : String(e), "error");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setDiffLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, view, selectedChange, tick, status]);
+  // Menu actions (routed only to focused window by Rust)
+  const handleMenuAction = useCallback(
+    (id: string) => {
+      const active = activeRootRef.current;
+      switch (id) {
+        case "gn.openRepo":
+          void pickRepoFolder("current");
+          break;
+        case "gn.openRepoNewWindow":
+          void pickRepoFolder("new");
+          break;
+        case "gn.newWindow":
+          void openInNewWindow("");
+          break;
+        case "gn.closeTab":
+          if (active) closeTab(active);
+          else getCurrentWindow().close().catch(() => {});
+          break;
+        case "gn.closeWindow":
+          getCurrentWindow().close().catch(() => {});
+          break;
+        case "gn.refresh":
+          if (active) sendRepoCommand({ root: active, action: "refresh" });
+          break;
+        case "gn.viewCommit":
+          if (active) sendRepoCommand({ root: active, action: "view", value: "commit" });
+          break;
+        case "gn.viewLog":
+          if (active) sendRepoCommand({ root: active, action: "view", value: "log" });
+          break;
+        case "gn.viewBranches":
+          if (active) sendRepoCommand({ root: active, action: "view", value: "branches" });
+          break;
+        case "gn.viewWorktrees":
+          if (active) sendRepoCommand({ root: active, action: "view", value: "worktrees" });
+          break;
+        case "gn.viewStashes":
+          if (active) sendRepoCommand({ root: active, action: "view", value: "stashes" });
+          break;
+        case "gn.toggleConsole":
+          setConsoleOpen((v) => !v);
+          break;
+        case "gn.toggleSplit":
+          toggleSideBySide();
+          break;
+        case "gn.shortcuts":
+          setShortcutsOpen(true);
+          break;
+        case "gn.fetch":
+          if (active) sendRepoCommand({ root: active, action: "fetch" });
+          break;
+        case "gn.pull":
+          if (active) sendRepoCommand({ root: active, action: "pull" });
+          break;
+        case "gn.pullRebase":
+          if (active) sendRepoCommand({ root: active, action: "pullRebase" });
+          break;
+        case "gn.pullFfOnly":
+          if (active) sendRepoCommand({ root: active, action: "pullFfOnly" });
+          break;
+        case "gn.push":
+          if (active) sendRepoCommand({ root: active, action: "push" });
+          break;
+        case "gn.pushForce":
+          if (active) sendRepoCommand({ root: active, action: "pushForce" });
+          break;
+        default:
+          break;
+      }
+    },
+    [closeTab, openInNewWindow, pickRepoFolder, toggleSideBySide]
+  );
 
-  // stash diff
-  useEffect(() => {
-    if (!root || view !== "stashes" || !selectedStash) {
-      setStashDiffData(null);
-      return;
-    }
-    let cancelled = false;
-    setDiffLoading(true);
-    api
-      .stashDiff(root, selectedStash)
-      .then((df) => {
-        if (!cancelled) setStashDiffData(df);
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setStashDiffData(null);
-          showToast(typeof e === "string" ? e : String(e), "error");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setDiffLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, view, selectedStash, tick]);
+  const menuHandlerRef = useRef(handleMenuAction);
+  menuHandlerRef.current = handleMenuAction;
 
-  // console events
   useEffect(() => {
-    let dispose: (() => void) | undefined;
-    listen("console-updated", () => {
-      api
-        .getConsole()
-        .then(setConsoleEntries)
-        .catch(() => {});
-    })
-      .then((fn) => {
-        dispose = fn;
-      })
-      .catch(() => {});
+    const un = listen<string>("menu-action", (event) => {
+      menuHandlerRef.current(event.payload);
+    });
     return () => {
-      dispose?.();
+      un.then((f) => f()).catch(() => {});
     };
   }, []);
 
-  useEffect(() => {
-    if (consoleOpen) {
-      api
-        .getConsole()
-        .then(setConsoleEntries)
-        .catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [consoleOpen, tick]);
-
-  // initial repo from CLI args
-  const openedRef = useRef(false);
-  useEffect(() => {
-    if (openedRef.current) return;
-    openedRef.current = true;
-    api
-      .initialRepo()
-      .then((p) => {
-        if (p) void openRepoPath(p);
-      })
-      .catch(() => {});
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // keyboard shortcuts (registered every render so closures are fresh)
+  // Non-native-menu keyboard shortcuts (tab cycling, focus filter)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const meta = e.metaKey || e.ctrlKey;
-      const key = e.key.toLowerCase();
-      if (meta && !e.shiftKey && key === "k") {
-        if (root) {
-          e.preventDefault();
-          setView("commit");
+      if (e.key === "Escape") {
+        if (menu) {
+          setMenu(null);
+          return;
         }
-      } else if (meta && e.key === "9") {
-        if (root) {
-          e.preventDefault();
-          setView("log");
+        if (branchDropdownOpen) {
+          setBranchDropdownOpen(false);
+          return;
         }
-      } else if (meta && e.shiftKey && key === "k") {
-        if (root) {
-          e.preventDefault();
-          void doPush();
+        if (shortcutsOpen) {
+          setShortcutsOpen(false);
+          return;
         }
-      } else if (meta && !e.shiftKey && key === "t") {
-        if (root) {
+      }
+      // Ctrl+Tab / Ctrl+Shift+Tab and Cmd+Alt+Left/Right switch repo tabs
+      if (e.ctrlKey && e.key === "Tab") {
+        e.preventDefault();
+        switchTabRelative(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (e.metaKey && e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        switchTabRelative(e.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
+      if (e.metaKey && e.key.toLowerCase() === "f") {
+        if (activeRootRef.current) {
           e.preventDefault();
-          void doPull();
+          sendRepoCommand({ root: activeRootRef.current, action: "focusFilter" });
         }
-      } else if (meta && !e.shiftKey && key === "r") {
-        if (root) {
-          e.preventDefault();
-          refresh();
-        }
-      } else if (e.key === "Escape") {
-        setMenu(null);
-        setRepoMenuOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [menu, branchDropdownOpen, shortcutsOpen, switchTabRelative]);
 
-  // ------------------------------------------------------------------ render
+  // Console data: live event + debounce refresh
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      api.getConsole().then((list) => {
+        if (!cancelled) setConsoleEntries(list);
+      }).catch(() => {});
+    };
+    refresh();
+    let timer: number | undefined;
+    const un = listen("console-updated", () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(refresh, 120);
+    });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      un.then((f) => f()).catch(() => {});
+    };
+  }, []);
 
-  const filteredCommits = useMemo(() => {
-    const commits = logData?.commits ?? [];
-    const graph = logData?.graph ?? [];
-    const q = filter.trim().toLowerCase();
-    const pairs = commits.map((c, i) => ({ c, row: graph[i] }));
-    if (!q) return pairs;
-    return pairs.filter(
-      ({ c }) =>
-        c.subject.toLowerCase().includes(q) ||
-        c.author.toLowerCase().includes(q) ||
-        c.oid.startsWith(q) ||
-        c.short.includes(q) ||
-        c.refs.some((r) => r.name.toLowerCase().includes(q))
+  // Auto-scroll console to bottom on new entries (if user is at bottom)
+  const filteredConsole = useMemo(() => {
+    const q = consoleSearch.trim().toLowerCase();
+    return consoleEntries.filter((e) => {
+      if (consoleOnlyRepo && activeRoot && e.cwd !== activeRoot) return false;
+      if (!q) return true;
+      return e.command.toLowerCase().includes(q) || e.output.toLowerCase().includes(q);
+    });
+  }, [consoleEntries, consoleOnlyRepo, activeRoot, consoleSearch]);
+
+  useEffect(() => {
+    if (consoleOpen && stickBottomRef.current && consoleScrollRef.current) {
+      const el = consoleScrollRef.current;
+      requestAnimationFrame(() => {
+        el.scrollTop = el.scrollHeight;
+      });
+    }
+  }, [filteredConsole.length, consoleOpen, consoleH]);
+
+  const openBranchDropdown = () => {
+    if (!activeRoot) return;
+    setBranchDropdownOpen((v) => !v);
+    setBranchDropdownSearch("");
+    if (!branchDropdownOpen) {
+      setBranchDropdownData(null);
+      api.getBranches(activeRoot).then(setBranchDropdownData).catch(() => setBranchDropdownData(null));
+    }
+  };
+
+  const openPullMenu = (e: React.MouseEvent) => {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setMenu({
+      x: rect.left,
+      y: rect.bottom + 4,
+      items: [
+        { label: "拉取（默认合并）", shortcut: "⌘T", action: () => handleMenuAction("gn.pull") },
+        { label: "拉取并变基（--rebase）", action: () => handleMenuAction("gn.pullRebase") },
+        { label: "拉取（仅快进，不产生合并提交）", action: () => handleMenuAction("gn.pullFfOnly") },
+      ],
+    });
+  };
+
+  const openPushMenu = (e: React.MouseEvent) => {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setMenu({
+      x: rect.left,
+      y: rect.bottom + 4,
+      items: [
+        { label: "推送当前分支", shortcut: "⇧⌘K", action: () => handleMenuAction("gn.push") },
+        {
+          label: "首次推送并设置上游分支",
+          action: () => activeRoot && sendRepoCommand({ root: activeRoot, action: "pushUpstream" }),
+        },
+        { separator: true },
+        { label: "安全强制推送（--force-with-lease）…", danger: true, action: () => handleMenuAction("gn.pushForce") },
+      ],
+    });
+  };
+
+  const openWindowMoreMenu = (e: React.MouseEvent) => {
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const items: MenuItem[] = [
+      { label: "打开仓库到当前窗口…", shortcut: "⌘O", action: () => void pickRepoFolder("current") },
+      { label: "在新窗口打开仓库…", shortcut: "⇧⌘O", action: () => void pickRepoFolder("new") },
+      { label: "新建空窗口", shortcut: "⌘N", action: () => void openInNewWindow("") },
+    ];
+    if (activeRoot) {
+      items.push(
+        { separator: true },
+        {
+          label: "新建工作树…",
+          action: () => sendRepoCommand({ root: activeRoot, action: "newWorktree" }),
+        },
+        {
+          label: "新建分支…",
+          action: () => sendRepoCommand({ root: activeRoot, action: "newBranch" }),
+        },
+        {
+          label: "储藏当前更改…",
+          action: () => {
+            sendRepoCommand({ root: activeRoot, action: "view", value: "stashes" });
+          },
+        },
+        { separator: true },
+        { label: "在访达中显示当前仓库", action: () => void api.revealInFinder(activeRoot, null) },
+        {
+          label: "复制当前仓库路径",
+          action: () => {
+            void navigator.clipboard.writeText(activeRoot);
+            showToast("已复制仓库路径", "info");
+          },
+        },
+        {
+          label: "关闭当前标签页",
+          shortcut: "⌘W",
+          action: () => closeTab(activeRoot),
+        }
+      );
+    }
+    items.push(
+      { separator: true },
+      { label: "键盘快捷键", shortcut: "⌘/", action: () => setShortcutsOpen(true) }
     );
-  }, [logData, filter]);
+    setMenu({ x: Math.max(8, rect.right - 250), y: rect.bottom + 4, items });
+  };
 
-  function renderOpBanner() {
-    if (!repo?.operation || !root) return null;
-    const conflicts = status?.entries.filter((e) => e.conflict).length ?? 0;
-    return (
-      <div className="op-banner">
-        <Icon name="warning" size={15} />
-        <span>
-          正在进行 <b>{operationLabel(repo.operation)}</b>
-          {conflicts > 0 ? `，还有 ${conflicts} 个冲突待解决` : "，可以继续完成操作"}
-        </span>
-        <div className="spacer" />
-        <button className="small-btn" disabled={busy} onClick={() => void doAbortOp()}>
-          中止
-        </button>
-        <button className="small-btn primary" disabled={busy || conflicts > 0} onClick={() => void doContinueOp()}>
-          继续
-        </button>
-      </div>
+  const openTabContextMenu = (ev: React.MouseEvent, root: string) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const name = shortRepoLabel(root, repoNames[root]);
+    setMenu({
+      x: ev.clientX,
+      y: ev.clientY,
+      items: [
+        { label: "关闭标签页", shortcut: "⌘W", action: () => closeTab(root) },
+        {
+          label: "关闭其他标签页",
+          disabled: tabs.length <= 1,
+          action: () => {
+            setTabs([root]);
+            setActiveRoot(root);
+          },
+        },
+        {
+          label: "全部关闭标签页",
+          action: () => {
+            setTabs([]);
+            setActiveRoot(null);
+          },
+        },
+        { separator: true },
+        { label: "在新窗口打开此仓库（保留当前标签）", action: () => void openInNewWindow(root) },
+        {
+          label: "移动到新窗口",
+          action: () => {
+            void openInNewWindow(root);
+            closeTab(root);
+          },
+        },
+        { separator: true },
+        { label: `在日志中查看 ${name}`, action: () => { setActiveRoot(root); sendRepoCommand({ root, action: "view", value: "log" }); } },
+        { separator: true },
+        { label: "在访达中显示", action: () => void api.revealInFinder(root, null) },
+        {
+          label: "复制仓库路径",
+          action: () => {
+            void navigator.clipboard.writeText(root);
+            showToast("已复制仓库路径", "info");
+          },
+        },
+      ],
+    });
+  };
+
+  const activeSummary = activeRoot ? summaries[activeRoot] : undefined;
+  const activeView = (activeSummary?.view as ViewKey | undefined) ?? "log";
+  const syncDisabled = !activeRoot;
+  const currentBranchText = activeSummary?.detached
+    ? "游离状态"
+    : activeSummary?.branch ?? (activeRoot ? "加载中…" : "");
+
+  const navItems: { key: ViewKey; label: string; icon: IconName; badge?: number; badgeKind?: string }[] = [
+    { key: "commit", label: "提交", icon: "commit", badge: activeSummary?.changes || undefined, badgeKind: "blue" },
+    { key: "log", label: "日志", icon: "log" },
+    { key: "branches", label: "分支", icon: "branch" },
+    {
+      key: "worktrees",
+      label: "工作树",
+      icon: "worktree",
+      badge: activeSummary?.worktreeCount && activeSummary.worktreeCount > 1 ? activeSummary.worktreeCount : undefined,
+      badgeKind: "green",
+    },
+    {
+      key: "stashes",
+      label: "储藏",
+      icon: "stash",
+      badge: activeSummary?.stashCount || undefined,
+      badgeKind: "gray",
+    },
+  ];
+
+  const filteredDropdownBranches = useMemo(() => {
+    const q = branchDropdownSearch.trim().toLowerCase();
+    return (branchDropdownData?.locals ?? []).filter(
+      (b) => !q || b.name.toLowerCase().includes(q)
     );
-  }
+  }, [branchDropdownData, branchDropdownSearch]);
 
-  function refChip(r: { name: string; kind: string; head: boolean }, i: number) {
-    const label = r.kind === "remote" ? r.name : r.name;
-    return (
-      <span key={i} className={`ref-chip ${r.kind} ${r.head ? "head" : ""}`} title={r.name}>
-        {r.head && <span className="ref-head-dot" />}
-        {label}
-      </span>
-    );
-  }
-
-  function renderLogView() {
-    if (!root) return null;
-    const commits = logData?.commits ?? [];
-    const maxLane = logData?.maxLane ?? 0;
-    const graphW = graphCellWidth(maxLane);
-    const selectedCommit = filteredCommits.find(({ c }) => c.oid === selectedOid)?.c ?? null;
-
-    return (
-      <div className="split log-split">
-        <div className="side-panel log-panel">
-          <div className="panel-head">
-            <span className="panel-title">提交日志</span>
-            <span className="count">{commits.length}{logData?.hasMore ? "+" : ""}</span>
-            <div className="spacer" />
-            <input
-              className="filter-input"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="筛选：信息 / 作者 / 哈希"
-              spellCheck={false}
-            />
-          </div>
-          <div className="panel-scroll">
-            {!logData && <div className="panel-hint">正在加载提交日志…</div>}
-            {logData && filteredCommits.length === 0 && (
-              <div className="panel-hint">{commits.length === 0 ? "这个仓库还没有任何提交" : "没有匹配的提交"}</div>
-            )}
-            {filteredCommits.map(({ c, row }) => (
-              <div
-                key={c.oid}
-                className={`commit-row ${selectedOid === c.oid ? "selected" : ""}`}
-                style={{ height: GRAPH_ROW_H }}
-                onClick={() => setSelectedOid(c.oid)}
-                onContextMenu={(e) => openCommitMenu(e, c)}
-                title={`${c.subject}\n${c.short} · ${c.author} · ${fullTime(c.time)}`}
-              >
-                <div className="graph-cell" style={{ width: graphW }}>
-                  <GraphCell row={row} maxLane={maxLane} selected={selectedOid === c.oid} />
+  return (
+    <ToastContext.Provider value={showToast}>
+      <div className="app-shell">
+        {/* Overlay title bar merged with repo tab strip; no duplicate brand icon or title */}
+        <header className="tab-strip" data-tauri-drag-region>
+          <div className="traffic-light-pad" data-tauri-drag-region />
+          <div className="repo-tabs" role="tablist">
+            {tabs.map((root, i) => {
+              const s = summaries[root];
+              const isActive = root === activeRoot;
+              const label = shortRepoLabel(root, repoNames[root]);
+              return (
+                <div
+                  key={root}
+                  role="tab"
+                  aria-selected={isActive}
+                  draggable
+                  className={`repo-tab ${isActive ? "active" : ""} ${dragOverIdx === i ? "drag-over" : ""}`}
+                  title={`${label}\n${root}${s?.branch ? `\n分支：${s.branch}` : ""}`}
+                  onClick={() => setActiveRoot(root)}
+                  onAuxClick={(ev) => {
+                    if (ev.button === 1) closeTab(root);
+                  }}
+                  onContextMenu={(ev) => openTabContextMenu(ev, root)}
+                  onDragStart={(ev) => {
+                    dragTabRoot.current = root;
+                    ev.dataTransfer.effectAllowed = "move";
+                    try {
+                      ev.dataTransfer.setData("text/plain", root);
+                    } catch {
+                      /* ignore */
+                    }
+                  }}
+                  onDragOver={(ev) => {
+                    ev.preventDefault();
+                    ev.dataTransfer.dropEffect = "move";
+                    const dragged = dragTabRoot.current;
+                    if (!dragged || dragged === root) return;
+                    setDragOverIdx(i);
+                    setTabs((prev) => {
+                      const from = prev.indexOf(dragged);
+                      const to = prev.indexOf(root);
+                      if (from < 0 || to < 0 || from === to) return prev;
+                      const next = [...prev];
+                      next.splice(from, 1);
+                      next.splice(to, 0, dragged);
+                      return next;
+                    });
+                  }}
+                  onDrop={(ev) => {
+                    ev.preventDefault();
+                    setDragOverIdx(null);
+                    dragTabRoot.current = null;
+                  }}
+                  onDragEnd={() => {
+                    setDragOverIdx(null);
+                    dragTabRoot.current = null;
+                  }}
+                >
+                  <span
+                    className={`tab-status-dot ${s?.operation ? "op" : (s?.changes ?? 0) > 0 ? "dirty" : "clean"}`}
+                    title={s?.operation ? `正在${operationLabel(s.operation)}` : (s?.changes ?? 0) > 0 ? `${s?.changes} 个未提交更改` : "工作区干净"}
+                  />
+                  <span className="repo-tab-title">{label}</span>
+                  {s && s.changes > 0 && <span className="repo-tab-count">{s.changes}</span>}
+                  <button
+                    className="repo-tab-close"
+                    title="关闭标签页 (⌘W)"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      closeTab(root);
+                    }}
+                  >
+                    <Icon name="close" size={12} />
+                  </button>
                 </div>
-                <div className="commit-main">
-                  <div className="commit-line1">
-                    {c.refs.filter((r) => r.kind !== "other").slice(0, 4).map(refChip)}
-                    <span className="commit-subject">{c.subject}</span>
-                  </div>
-                  <div className="commit-line2">
-                    <span className="commit-author">{c.author}</span>
-                    <span className="dot-sep">·</span>
-                    <span>{timeAgo(c.time)}</span>
-                    <span className="commit-short">{c.short}</span>
-                  </div>
-                </div>
-              </div>
-            ))}
-            {logData?.hasMore && (
-              <div className="load-more-wrap">
-                <button className="load-more" disabled={logLoading} onClick={() => void loadMore()}>
-                  {logLoading ? "加载中…" : "加载更多提交"}
-                </button>
-              </div>
-            )}
+              );
+            })}
           </div>
-        </div>
+          <button
+            className="icon-btn tab-add-btn"
+            title="打开仓库到当前窗口 (⌘O)"
+            onClick={() => void pickRepoFolder("current")}
+          >
+            <Icon name="plus" size={15} />
+          </button>
+          <div className="tab-strip-right" data-tauri-drag-region>
+            <button
+              className="icon-btn"
+              title="在新窗口打开仓库 (⇧⌘O)"
+              onClick={() => void pickRepoFolder("new")}
+            >
+              <Icon name="window" size={15} />
+            </button>
+            <button className="icon-btn" title="更多操作" onClick={openWindowMoreMenu}>
+              <Icon name="more" size={15} />
+            </button>
+          </div>
+        </header>
 
-        <div className="main-panel">
-          {!selectedCommit && !commitDetail ? (
-            <div className="detail-empty">选择左侧的一条提交查看详情</div>
-          ) : (
-            <div className="commit-detail">
-              <div className="commit-detail-head">
-                <div className="commit-detail-title">
-                  {commitDetail?.refs.filter((r) => r.kind !== "other").map(refChip)}
-                  <h2>{commitDetail?.subject ?? selectedCommit?.subject}</h2>
-                  {commitDetail?.body && commitDetail.body.trim().length > 0 && (
-                    <pre className="commit-body">{commitDetail.body.trim()}</pre>
+        {activeRoot ? (
+          <>
+            {/* Single unified toolbar: view navigation on the left, branch & sync on the right */}
+            <div className="main-toolbar">
+              <nav className="view-nav" aria-label="仓库视图">
+                {navItems.map((n) => (
+                  <button
+                    key={n.key}
+                    className={`view-nav-btn ${activeView === n.key ? "active" : ""}`}
+                    onClick={() => sendRepoCommand({ root: activeRoot, action: "view", value: n.key })}
+                  >
+                    <Icon name={n.icon} size={15} />
+                    <span>{n.label}</span>
+                    {n.badge !== undefined && n.badge > 0 && (
+                      <span className={`nav-badge ${n.badgeKind ?? "gray"}`}>{n.badge}</span>
+                    )}
+                  </button>
+                ))}
+              </nav>
+
+              <div className="spacer" />
+
+              <div className="toolbar-actions">
+                <div className="branch-pill-wrap">
+                  <button
+                    className={`branch-pill ${branchDropdownOpen ? "active" : ""}`}
+                    onClick={openBranchDropdown}
+                    title="当前分支（点击快速切换本地分支）"
+                  >
+                    <Icon name="branch" size={14} />
+                    <span className="branch-pill-text">{currentBranchText}</span>
+                    {(activeSummary?.ahead || activeSummary?.behind) ? (
+                      <span className="ahead-behind-pill" title={`领先上游 ${activeSummary.ahead} 个提交，落后 ${activeSummary.behind} 个提交`}>
+                        {activeSummary.ahead ? `↑${activeSummary.ahead}` : ""}
+                        {activeSummary.behind ? `↓${activeSummary.behind}` : ""}
+                      </span>
+                    ) : null}
+                    <Icon name="chevron-down" size={12} />
+                  </button>
+                  {branchDropdownOpen && (
+                    <>
+                      <div className="click-catcher" onClick={() => setBranchDropdownOpen(false)} />
+                      <div className="branch-dropdown">
+                        <div className="dropdown-search">
+                          <Icon name="search" size={13} className="search-icon" />
+                          <input
+                            autoFocus
+                            placeholder="搜索本地分支…"
+                            value={branchDropdownSearch}
+                            onChange={(e) => setBranchDropdownSearch(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setBranchDropdownOpen(false);
+                              if (e.key === "Enter") {
+                                const first = filteredDropdownBranches[0];
+                                if (first) {
+                                  setBranchDropdownOpen(false);
+                                  if (first.worktreePath) openInCurrentWindow(first.worktreePath);
+                                  else sendRepoCommand({ root: activeRoot, action: "checkout", value: first.name });
+                                }
+                              }
+                            }}
+                          />
+                        </div>
+                        <div className="dropdown-list">
+                          {filteredDropdownBranches.length === 0 ? (
+                            <div className="list-empty">{branchDropdownData ? "无匹配分支" : "正在读取分支…"}</div>
+                          ) : (
+                            filteredDropdownBranches.map((b) => (
+                              <div
+                                key={b.fullRef}
+                                className={`dropdown-item ${b.current ? "current" : ""}`}
+                                onClick={() => {
+                                  setBranchDropdownOpen(false);
+                                  if (b.worktreePath) {
+                                    void openInCurrentWindow(b.worktreePath);
+                                  } else if (!b.current) {
+                                    sendRepoCommand({ root: activeRoot, action: "checkout", value: b.name });
+                                  }
+                                }}
+                              >
+                                <span className="dropdown-check">{b.current ? <Icon name="check" size={13} /> : null}</span>
+                                <span className="dropdown-item-name">{b.name}</span>
+                                {b.worktreePath && (
+                                  <span className="wt-tag" title={`已在工作树 ${b.worktreePath} 检出，点击打开该工作树`}>
+                                    工作树
+                                  </span>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                        <div className="dropdown-foot">
+                          <button
+                            className="link-btn"
+                            onClick={() => {
+                              setBranchDropdownOpen(false);
+                              sendRepoCommand({ root: activeRoot, action: "newBranch" });
+                            }}
+                          >
+                            + 新建分支…
+                          </button>
+                          <button
+                            className="link-btn"
+                            onClick={() => {
+                              setBranchDropdownOpen(false);
+                              sendRepoCommand({ root: activeRoot, action: "view", value: "branches" });
+                            }}
+                          >
+                            管理全部分支与标签
+                          </button>
+                        </div>
+                      </div>
+                    </>
                   )}
                 </div>
-                <div className="commit-meta">
-                  <span className="meta-item">
-                    <b>{commitDetail?.author}</b> {commitDetail?.email && `<${commitDetail.email}>`}
-                  </span>
-                  <span className="meta-item">{commitDetail ? fullTime(commitDetail.time) : ""}</span>
-                  <span className="meta-item">
-                    提交 <code className="oid-short">{commitDetail?.short}</code>
-                    {commitDetail?.parents?.[0] && (
-                      <>
-                        {" "}
-                        · 父提交 <code className="oid-short">{commitDetail.parents[0].slice(0, 7)}</code>
-                      </>
-                    )}
-                  </span>
+
+                <div className="sync-btn-group">
+                  <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.fetch")} title="获取全部远程更新（⌥⌘F）">
+                    <Icon name="fetch" size={14} />
+                    <span>获取</span>
+                  </button>
+                  <div className="split-btn-group">
+                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.pull")} title="拉取当前分支 (⌘T)">
+                      <Icon name="pull" size={14} />
+                      <span>拉取</span>
+                    </button>
+                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPullMenu} title="更多拉取方式">
+                      <Icon name="chevron-down" size={12} />
+                    </button>
+                  </div>
+                  <div className="split-btn-group">
+                    <button className="toolbar-btn" disabled={syncDisabled} onClick={() => handleMenuAction("gn.push")} title="推送当前分支 (⇧⌘K)">
+                      <Icon name="push" size={14} />
+                      <span>推送</span>
+                    </button>
+                    <button className="toolbar-btn split-arrow" disabled={syncDisabled} onClick={openPushMenu} title="更多推送方式">
+                      <Icon name="chevron-down" size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                <button className="icon-btn toolbar-refresh" title="刷新当前仓库 (⌘R)" onClick={() => handleMenuAction("gn.refresh")}>
+                  <Icon name="refresh" size={14} />
+                </button>
+              </div>
+            </div>
+
+            {/* Mounted repo workspaces: inactive ones stay alive with preserved scroll & drafts */}
+            <div className="content-stack">
+              {tabs.map((root) => (
+                <RepoWorkspace
+                  key={root}
+                  root={root}
+                  active={root === activeRoot}
+                  sideBySide={sideBySide}
+                  onToggleSideBySide={toggleSideBySide}
+                  onSummary={onSummary}
+                  onOpenInCurrentWindow={(p) => void openInCurrentWindow(p)}
+                  onOpenInNewWindow={(p) => void openInNewWindow(p)}
+                  onCloseSelf={() => closeTab(root)}
+                />
+              ))}
+            </div>
+          </>
+        ) : (
+          /* Welcome screen — pure Chinese feature cards, no duplicate logo on top-left */
+          <div className="welcome-screen">
+            <div className="welcome-hero">
+              <div className="hero-icon">
+                <Icon name="worktree" size={32} />
+              </div>
+              <h1 className="welcome-title">GitNest</h1>
+              <p className="welcome-subtitle">熟悉的提交列表与变更勾选体验，融合直观的暂存区与多分支并行能力</p>
+
+              <div className="welcome-actions">
+                <button className="primary large-btn" onClick={() => void pickRepoFolder("current")}>
+                  打开本地仓库…（⌘O）
+                </button>
+                <button className="large-btn" onClick={() => void pickRepoFolder("new")}>
+                  在新窗口打开…（⇧⌘O）
+                </button>
+              </div>
+
+              <div className="feature-cards">
+                <div className="feature-card">
+                  <Icon name="commit" size={20} className="accent-icon" />
+                  <h4>精细提交与差异</h4>
+                  <p>支持按文件勾选或按差异块部分提交；变更列表与暂存区两种模式随心切换。</p>
+                </div>
+                <div className="feature-card">
+                  <Icon name="worktree" size={20} className="accent-icon" />
+                  <h4>多工作树并行</h4>
+                  <p>同一仓库的不同分支同时检出到多个目录，互不干扰，一键切换或开新窗口。</p>
+                </div>
+                <div className="feature-card">
+                  <Icon name="window" size={20} className="accent-icon" />
+                  <h4>多仓库多窗口</h4>
+                  <p>单窗口内用标签页管理多个仓库，标签支持拖拽排序，右键可移动到新窗口。</p>
                 </div>
               </div>
-              <div className="commit-detail-body">
-                <div className="commit-files">
-                  <div className="section-label">
-                    变更的文件 <span className="count">{commitDetail?.files.length ?? 0}</span>
+
+              {recent.length > 0 && (
+                <div className="recent-panel">
+                  <div className="recent-head">
+                    <span>最近打开的仓库</span>
+                    <button
+                      className="link-btn"
+                      onClick={() => {
+                        localStorage.removeItem(RECENT_KEY);
+                        setRecent([]);
+                      }}
+                    >
+                      清空列表
+                    </button>
                   </div>
-                  <div className="commit-file-list">
-                    {(commitDetail?.files ?? []).map((f: CommitFile) => {
-                      const { dir, name } = splitPath(f.path);
-                      const st = (f.status || "M").toUpperCase().slice(0, 1);
-                      return (
-                        <div
-                          key={f.path}
-                          className={`commit-file-row ${selectedCommitFile === f.path ? "selected" : ""}`}
-                          onClick={() => setSelectedCommitFile(f.path)}
-                          title={f.origPath ? `${f.origPath} → ${f.path}` : f.path}
-                        >
-                          <span className={`status-badge st-${statusClassFromCode(st)}`}>{st}</span>
-                          <span className="change-path">
-                            <span className="dir">{dir}</span>
-                            <span className="name">{name}</span>
-                          </span>
+                  <div className="recent-list">
+                    {recent.map((r) => (
+                      <div
+                        key={r.root}
+                        className="recent-item"
+                        onClick={() => void openInCurrentWindow(r.root)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setMenu({
+                            x: e.clientX,
+                            y: e.clientY,
+                            items: [
+                              { label: "在当前窗口打开", action: () => void openInCurrentWindow(r.root) },
+                              { label: "在新窗口打开", action: () => void openInNewWindow(r.root) },
+                              { separator: true },
+                              { label: "从最近列表中移除", action: () => setRecent(removeRecent(recent, r.root)) },
+                            ],
+                          });
+                        }}
+                      >
+                        <Icon name="folder" size={16} className="recent-folder-icon" />
+                        <div className="recent-item-info">
+                          <div className="recent-item-name">{r.name}</div>
+                          <div className="recent-item-path" title={r.root}>
+                            {shortenPath(r.root)}
+                          </div>
                         </div>
-                      );
-                    })}
-                    {commitDetail && commitDetail.files.length === 0 && (
-                      <div className="panel-hint small">此提交没有文件变更</div>
-                    )}
+                        <button
+                          className="small-btn recent-new-win"
+                          title="在新窗口打开"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openInNewWindow(r.root);
+                          }}
+                        >
+                          <Icon name="window" size={13} />
+                        </button>
+                      </div>
+                    ))}
                   </div>
                 </div>
-                <div className="diff-pane">
-                  <div className="diff-pane-head">{selectedCommitFile ?? "差异"}</div>
-                  <DiffView diff={commitDiff} loading={diffLoading} emptyText="选择左侧文件查看差异" />
-                </div>
-              </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
-    );
-  }
+          </div>
+        )}
 
-  function renderCommitView() {
-    if (!root) return null;
-    const entries = status?.entries ?? [];
-    const conflicts = entries.filter((e) => e.conflict);
-    const selectable = entries.filter((e) => e.kind !== "conflict");
-    const checkedCount = selectable.filter((e) => !unchecked.has(e.path)).length;
-    const allChecked = selectable.length > 0 && checkedCount === selectable.length;
-    const branchLabel = status?.detached ? "分离 HEAD" : status?.branch ?? "";
-
-    return (
-      <div className="commit-view">
-        {renderOpBanner()}
-        <div className="split">
-          <div className="side-panel commit-panel">
-            <div className="panel-head">
-              <span className="panel-title">提交到 {branchLabel}</span>
-              <div className="spacer" />
-              <span className="count">
-                已选 {checkedCount}/{selectable.length}
-              </span>
-            </div>
-            <div className="change-list-head">
+        {/* Console drawer: resizable, chronological, collapsed-by-default long output */}
+        {consoleOpen && (
+          <div className="console-drawer" style={{ height: consoleH }}>
+            <Splitter
+              orientation="horizontal"
+              size={consoleH}
+              onChange={setConsoleH}
+              min={100}
+              max={() => Math.max(180, window.innerHeight - 280)}
+              defaultSize={200}
+              invert
+            />
+            <div className="console-head">
+              <Icon name="terminal" size={14} className="accent-icon" />
+              <span className="console-title">Git 命令控制台</span>
+              <span className="count-muted">{filteredConsole.length} 条</span>
+              <div className="toolbar-sep" />
               <label className="check-label">
                 <input
                   type="checkbox"
                   className="checkbox"
-                  checked={allChecked}
-                  disabled={selectable.length === 0}
-                  onChange={() => toggleAll(selectable)}
+                  checked={consoleOnlyRepo}
+                  onChange={(e) => setConsoleOnlyRepo(e.target.checked)}
                 />
-                <span>默认变更列表</span>
+                <span>仅当前仓库</span>
               </label>
-              {conflicts.length > 0 && <span className="conflict-count">{conflicts.length} 个冲突</span>}
-            </div>
-            <div className="panel-scroll change-list">
-              {entries.length === 0 && status && (
-                <div className="panel-hint">工作区干净，没有待提交的更改 🎉</div>
-              )}
-              {!status && <div className="panel-hint">正在读取工作区状态…</div>}
-              {entries.map((e) => {
-                const { dir, name } = splitPath(e.path);
-                const letter = statusLetter(e);
-                const cls = e.conflict ? "conflict" : e.kind === "untracked" ? "untracked" : statusClassFromCode(letter);
-                return (
-                  <div
-                    key={e.path}
-                    className={`change-row ${selectedChange === e.path ? "selected" : ""} ${e.conflict ? "is-conflict" : ""}`}
-                    onClick={() => setSelectedChange(e.path)}
-                    onDoubleClick={() => e.conflict && openConflict(e.path)}
-                    title={e.origPath ? `${e.origPath} → ${e.path}` : e.path}
-                  >
-                    {e.conflict ? (
-                      <span className="conflict-dot" title="存在冲突">
-                        <Icon name="warning" size={13} />
-                      </span>
-                    ) : (
-                      <input
-                        type="checkbox"
-                        className="checkbox"
-                        checked={!unchecked.has(e.path)}
-                        onClick={(ev) => ev.stopPropagation()}
-                        onChange={() => toggleChecked(e.path)}
-                      />
-                    )}
-                    <span className={`status-badge st-${cls}`}>{letter}</span>
-                    <span className="change-path">
-                      <span className="dir">{dir}</span>
-                      <span className="name">{name}</span>
-                      {e.origPath && <span className="orig"> ← {e.origPath}</span>}
-                    </span>
-                    {e.conflict && (
-                      <button
-                        className="small-btn warn"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          openConflict(e.path);
-                        }}
-                      >
-                        解决冲突…
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="commit-form">
-              <div className="section-label">提交信息</div>
-              <textarea
-                className="commit-message"
-                value={commitMessage}
-                onChange={(e) => setCommitMessage(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    void doCommit(false);
-                  }
-                }}
-                placeholder="描述这次更改…（⌘Enter 提交）"
-                spellCheck={false}
-                rows={4}
+              <input
+                className="text-input console-filter-input"
+                placeholder="搜索命令或输出…"
+                value={consoleSearch}
+                onChange={(e) => setConsoleSearch(e.target.value)}
               />
-              <div className="commit-options">
-                <label className="check-label">
-                  <input
-                    type="checkbox"
-                    className="checkbox"
-                    checked={amend}
-                    onChange={(e) => toggleAmend(e.target.checked)}
-                  />
-                  <span>修订上次提交（Amend）</span>
-                </label>
-                <div className="spacer" />
-                <span className="muted small">{repo?.head ? `HEAD ${repo.head.slice(0, 7)}` : "尚无提交"}</span>
-              </div>
-              <div className="commit-buttons">
-                <button
-                  className="primary wide"
-                  disabled={committing || busy}
-                  onClick={() => void doCommit(false)}
-                >
-                  {committing ? "提交中…" : amend ? "修订提交" : "提交"}
-                </button>
-                <button className="wide" disabled={committing || busy} onClick={() => void doCommit(true)} title="提交后立即 Push">
-                  提交并推送
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="main-panel">
-            <div className="diff-pane-head">
-              {selectedChange ? selectedChange : "选择左侧文件查看差异"}
-            </div>
-            <DiffView diff={workDiff} loading={diffLoading && !!selectedChange} emptyText="选择左侧文件查看差异" />
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  function renderBranchesView() {
-    if (!root || !repo) return null;
-    const list = branches;
-    return (
-      <div className="split">
-        <div className="side-panel branches-panel">
-          <div className="panel-head">
-            <span className="panel-title">分支与标签</span>
-            <div className="spacer" />
-            <button className="small-btn primary" onClick={() => promptNewBranch(null)}>
-              + 新建分支
-            </button>
-          </div>
-          <div className="panel-scroll">
-            {!list && <div className="panel-hint">正在读取分支…</div>}
-            {list && (
-              <>
-                <div className="section-label">
-                  本地分支 <span className="count">{list.locals.length}</span>
-                </div>
-                {list.locals.map((b) => (
-                  <div key={b.fullRef} className={`branch-row ${b.current ? "current" : "has-actions"}`} title={b.name}>
-                    <span className="branch-mark">{b.current ? <Icon name="dot" size={9} /> : null}</span>
-                    <span className="branch-name">{b.name}</span>
-                    {b.current && <span className="branch-upstream">{b.upstream ?? ""}</span>}
-                    <span className="row-actions">
-                      {!b.current && (
-                        <>
-                          <button className="tiny-btn" onClick={() => void doCheckout(b.name)}>
-                            检出
-                          </button>
-                          <button className="tiny-btn" onClick={() => void doMerge(b.name)}>
-                            合并
-                          </button>
-                          <button className="tiny-btn" onClick={() => void doRebase(b.name)}>
-                            变基
-                          </button>
-                          <button className="tiny-btn danger" onClick={() => void doDeleteBranch(b.name)}>
-                            删除
-                          </button>
-                        </>
-                      )}
-                    </span>
-                  </div>
-                ))}
-
-                <div className="section-label">
-                  远程分支 <span className="count">{list.remotes.length}</span>
-                </div>
-                {list.remotes.length === 0 && <div className="panel-hint small">没有远程分支</div>}
-                {list.remotes.map((b) => (
-                  <div key={b.fullRef} className="branch-row remote" title={b.name}>
-                    <span className="branch-mark" />
-                    <span className="branch-name">{b.name}</span>
-                    <span className="row-actions">
-                      <button className="tiny-btn" onClick={() => void doCheckoutRemote(b)}>
-                        检出
-                      </button>
-                    </span>
-                  </div>
-                ))}
-
-                <div className="section-label">
-                  标签 <span className="count">{list.tags.length}</span>
-                </div>
-                {list.tags.length === 0 && <div className="panel-hint small">还没有标签</div>}
-                {list.tags.map((b) => (
-                  <div key={b.fullRef} className="branch-row tag" title={b.fullRef}>
-                    <span className="branch-mark tag-mark">#</span>
-                    <span className="branch-name">{b.name}</span>
-                  </div>
-                ))}
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className="main-panel">
-          {renderOpBanner()}
-          <div className="detail-pad">
-            <h2 className="detail-title">
-              <Icon name="branch" size={18} />
-              {repo.detached ? `分离 HEAD @ ${repo.head?.slice(0, 7) ?? "?"}` : repo.branch ?? "（尚无分支）"}
-            </h2>
-            <div className="kv-grid">
-              <span className="kv-k">HEAD 提交</span>
-              <span className="kv-v">{repo.head ? <code>{repo.head}</code> : "尚无提交"}</span>
-              <span className="kv-k">上游分支</span>
-              <span className="kv-v">{status?.upstream ?? "（未设置）"}</span>
-              <span className="kv-k">领先 / 落后</span>
-              <span className="kv-v">
-                <span className="ahead">↑ {status?.ahead ?? 0}</span>{" "}
-                <span className="behind">↓ {status?.behind ?? 0}</span>
-              </span>
-            </div>
-            <div className="tips-card">
-              <div className="tips-title">操作提示</div>
-              <ul>
-                <li>本地分支右侧可以直接「检出 / 合并 / 变基 / 删除」。</li>
-                <li>远程分支点「检出」会在本地创建同名跟踪分支。</li>
-                <li>在「日志」视图里右键任意提交，可以新建分支、打标签、Cherry-Pick、Revert 或 Reset。</li>
-              </ul>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  function renderStashesView() {
-    if (!root) return null;
-    return (
-      <div className="split">
-        <div className="side-panel">
-          <div className="panel-head">
-            <span className="panel-title">贮藏（Stash）</span>
-            <span className="count">{stashes.length}</span>
-            <div className="spacer" />
-            <button className="small-btn primary" onClick={() => promptStash()}>
-              + 贮藏当前更改
-            </button>
-          </div>
-          <div className="panel-scroll">
-            {stashes.length === 0 && <div className="panel-hint">还没有贮藏。点击右上角把当前工作区改动暂存起来。</div>}
-            {stashes.map((s) => (
-              <div
-                key={s.index}
-                className={`stash-row ${selectedStash === s.index ? "selected" : ""}`}
-                onClick={() => setSelectedStash(s.index)}
-              >
-                <div className="stash-main">
-                  <div className="stash-msg">{s.message}</div>
-                  <div className="stash-meta">
-                    {s.index} · {timeAgo(s.time)}
-                  </div>
-                </div>
-                <span className="row-actions">
-                  <button
-                    className="tiny-btn"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      void doStashPop(s);
-                    }}
-                  >
-                    应用
-                  </button>
-                  <button
-                    className="tiny-btn danger"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      void doStashDrop(s);
-                    }}
-                  >
-                    删除
-                  </button>
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-        <div className="main-panel">
-          <div className="diff-pane-head">{selectedStash ? `stash ${selectedStash} 的差异` : "选择一条贮藏查看差异"}</div>
-          <DiffView diff={stashDiffData} loading={diffLoading && !!selectedStash} emptyText="选择左侧的贮藏查看内容" />
-        </div>
-      </div>
-    );
-  }
-
-  function renderConsole() {
-    if (!consoleOpen) return null;
-    return (
-      <div className="console-drawer">
-        <div className="console-head">
-          <span className="panel-title">
-            <Icon name="terminal" size={14} /> Git 控制台
-          </span>
-          <span className="count">{consoleEntries.length} 条</span>
-          <div className="spacer" />
-          <button
-            className="small-btn"
-            onClick={() => {
-              api
-                .clearConsole()
-                .then(() => setConsoleEntries([]))
-                .catch(() => {});
-            }}
-          >
-            清空
-          </button>
-          <button className="small-btn" onClick={() => setConsoleOpen(false)}>
-            收起
-          </button>
-        </div>
-        <div className="console-body">
-          {consoleEntries.length === 0 && <div className="panel-hint small">还没有执行过 git 命令</div>}
-          {[...consoleEntries].reverse().map((c, i) => (
-            <div key={i} className="console-entry">
-              <div className="console-cmd">
-                <span className={`console-status ${c.ok ? "ok" : "err"}`}>{c.ok ? "✓" : "✗"}</span>
-                <span className="console-time">
-                  {new Date(c.time * 1000).toLocaleTimeString("zh-CN", { hour12: false })}
-                </span>
-                <code>$ {c.command}</code>
-              </div>
-              {c.output.trim() && <pre className="console-output">{c.output.trim()}</pre>}
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
-  function renderWelcome() {
-    return (
-      <div className="welcome">
-        <img src={appIcon} alt="" className="welcome-icon" />
-        <h1>GitNest</h1>
-        <p className="welcome-tagline">IDEA Git 的手感，终于不用开 IDE 了。</p>
-        <button className="primary big" onClick={() => void pickFolder()}>
-          <Icon name="folder" size={16} /> 打开 Git 仓库…
-        </button>
-        <div className="welcome-features">
-          <div className="wf-card">
-            <div className="wf-title">提交图</div>
-            <div className="wf-desc">泳道式分支图，右键提交即可新建分支、cherry-pick、revert、reset。</div>
-          </div>
-          <div className="wf-card">
-            <div className="wf-title">Changelist 勾选提交</div>
-            <div className="wf-desc">像 IDEA 的提交工具窗一样直接勾选文件提交，不用先手动 add 到暂存区。</div>
-          </div>
-          <div className="wf-card">
-            <div className="wf-title">三栏冲突解决</div>
-            <div className="wf-desc">左右对比 + 中间结果，逐块选择「左 / 右 / 都保留」，也支持手动编辑。</div>
-          </div>
-        </div>
-        {recent.length > 0 && (
-          <div className="recent-box">
-            <div className="recent-title">最近打开</div>
-            {recent.map((r) => (
-              <div key={r} className="recent-row">
-                <button className="recent-open" onClick={() => void openRepoPath(r)} title={r}>
-                  <Icon name="folder" size={14} />
-                  <span className="recent-path">{r}</span>
-                </button>
-                <button className="icon-btn" title="从列表移除" onClick={() => removeRecent(r)}>
-                  <Icon name="close" size={12} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="welcome-hint muted small">提示：也可以在终端用 `gitnest /path/to/repo` 直接打开仓库</div>
-      </div>
-    );
-  }
-
-  const railItems: { view: View; icon: IconName; label: string; hint: string; badge?: number }[] = [
-    { view: "commit", icon: "commit", label: "提交", hint: "提交 (⌘K)", badge: status?.entries.length || undefined },
-    { view: "log", icon: "log", label: "日志", hint: "日志 (⌘9)" },
-    { view: "branches", icon: "branch", label: "分支", hint: "分支" },
-    { view: "stashes", icon: "stash", label: "贮藏", hint: "贮藏", badge: stashes.length || undefined },
-  ];
-
-  return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <img src={appIcon} alt="" className="brand-icon" />
-          <span className="brand-name">GitNest</span>
-        </div>
-
-        {repo ? (
-          <>
-            <div className="repo-switch-wrap">
-              <button className="repo-switch" title={repo.root} onClick={() => setRepoMenuOpen((o) => !o)}>
-                <span className="repo-name">{repo.name}</span>
-                <Icon name="chevron-down" size={14} />
-              </button>
-              {repoMenuOpen && (
-                <>
-                  <div className="click-catcher" onClick={() => setRepoMenuOpen(false)} />
-                  <div className="repo-menu">
-                    <button className="menu-item" onClick={() => void pickFolder()}>
-                      <Icon name="folder" size={14} /> 打开其他仓库…
-                    </button>
-                    <div className="menu-sep" />
-                    <div className="menu-label">最近仓库</div>
-                    {recent.map((r) => (
-                      <button
-                        key={r}
-                        className="menu-item path"
-                        title={r}
-                        onClick={() => void openRepoPath(r)}
-                      >
-                        {r}
-                      </button>
-                    ))}
-                    {recent.length === 0 && <div className="menu-empty">暂无</div>}
-                  </div>
-                </>
-              )}
-            </div>
-
-            {repo.detached ? (
-              <span className="branch-pill">
-                <Icon name="branch" size={13} />
-                detached @ {repo.head?.slice(0, 7) ?? "?"}
-              </span>
-            ) : repo.branch ? (
-              <button className="branch-pill" title="查看分支" onClick={() => setView("branches")}>
-                <Icon name="branch" size={13} />
-                <span>{repo.branch}</span>
-                {!!status && status.ahead > 0 && <span className="ahead">↑{status.ahead}</span>}
-                {!!status && status.behind > 0 && <span className="behind">↓{status.behind}</span>}
-              </button>
-            ) : null}
-
-            {repo.operation && (
-              <button className="op-chip" title="查看进行中的操作" onClick={() => setView("branches")}>
-                <Icon name="warning" size={13} />
-                <span>正在进行 {operationLabel(repo.operation)}</span>
-              </button>
-            )}
-
-            <div className="spacer" />
-
-            <div className="top-actions">
-              <button className="tool-btn" title="Fetch (git fetch --all --prune)" disabled={busy} onClick={() => void doFetch()}>
-                <Icon name="fetch" size={15} />
-                <span>Fetch</span>
-              </button>
-              <button className="tool-btn" title="Pull (⌘T)" disabled={busy} onClick={() => void doPull()}>
-                <Icon name="pull" size={15} />
-                <span>Pull</span>
-              </button>
-              <button className="tool-btn" title="Push (⌘⇧K)" disabled={busy} onClick={() => void doPush()}>
-                <Icon name="push" size={15} />
-                <span>Push</span>
-              </button>
-              <button className="tool-btn icon-only" title="刷新 (⌘R)" disabled={busy} onClick={refresh}>
-                <Icon name="refresh" size={15} />
-              </button>
-              <button
-                className={`tool-btn ${consoleOpen ? "active" : ""}`}
-                title="Git 控制台"
-                onClick={() => setConsoleOpen((o) => !o)}
-              >
-                <Icon name="terminal" size={15} />
-                <span>控制台</span>
-              </button>
-            </div>
-          </>
-        ) : (
-          <div className="spacer" />
-        )}
-      </header>
-
-      {!repo ? (
-        renderWelcome()
-      ) : (
-        <div className="body">
-          <div className="workspace">
-            <nav className="rail">
-              {railItems.map((it) => (
-                <button
-                  key={it.view}
-                  className={`rail-btn ${view === it.view ? "active" : ""}`}
-                  title={it.hint}
-                  onClick={() => setView(it.view)}
-                >
-                  <span className="rail-icon-wrap">
-                    <Icon name={it.icon} size={20} />
-                    {it.badge ? <span className="rail-badge">{it.badge > 99 ? "99+" : it.badge}</span> : null}
-                  </span>
-                  <span className="rail-label">{it.label}</span>
-                </button>
-              ))}
               <div className="spacer" />
               <button
-                className={`rail-btn ${consoleOpen ? "active" : ""}`}
-                title="Git 控制台"
-                onClick={() => setConsoleOpen((o) => !o)}
+                className="small-btn"
+                onClick={() => {
+                  setExpandedCmds(new Set());
+                  api.clearConsole().then(() => setConsoleEntries([])).catch(() => {});
+                }}
               >
-                <Icon name="terminal" size={20} />
-                <span className="rail-label">控制台</span>
+                清空
               </button>
-            </nav>
-
-            <main className="content">
-              {view === "log" && renderLogView()}
-              {view === "commit" && renderCommitView()}
-              {view === "branches" && renderBranchesView()}
-              {view === "stashes" && renderStashesView()}
-            </main>
+              <button className="icon-btn" title="关闭控制台 (⌘J)" onClick={() => setConsoleOpen(false)}>
+                <Icon name="close" size={14} />
+              </button>
+            </div>
+            <div
+              ref={consoleScrollRef}
+              className="console-body"
+              onScroll={() => {
+                const el = consoleScrollRef.current;
+                if (el) stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+              }}
+            >
+              {filteredConsole.length === 0 ? (
+                <div className="empty-state small">
+                  {consoleEntries.length === 0 ? "尚未执行任何 Git 命令" : "没有符合当前过滤条件的命令记录"}
+                </div>
+              ) : (
+                filteredConsole.map((entry, idx) => {
+                  const key = entry.time * 10000 + idx;
+                  const expanded = expandedCmds.has(key);
+                  const firstOut = entry.output
+                    .split("\n")
+                    .map((l) => l.replace(/[\u0000-\u001f]+/g, " ").trim())
+                    .find((l) => l && l !== "[stderr]" && l !== "[stdout]");
+                  const cmdText = entry.command.replace(/[\u0000-\u001f]/g, (ch) =>
+                    ch === "\u0000" ? "\\0" : "\\x" + ch.charCodeAt(0).toString(16).padStart(2, "0")
+                  );
+                  return (
+                    <div key={key} className={`console-entry ${entry.ok ? "" : "failed"}`}>
+                      <div
+                        className="console-entry-head"
+                        onClick={() =>
+                          setExpandedCmds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(key)) next.delete(key);
+                            else next.add(key);
+                            return next;
+                          })
+                        }
+                      >
+                        <Icon name={expanded ? "chevron-down" : "chevron-right"} size={12} className="console-chevron" />
+                        <span className={`console-ok-dot ${entry.ok ? "ok" : "err"}`}>
+                          {entry.ok ? "✓" : "✕"}
+                        </span>
+                        <span className="console-time">{consoleTime(entry.time)}</span>
+                        <span className="console-cwd" title={entry.cwd}>
+                          {shortenPath(entry.cwd)}
+                        </span>
+                        <span className="console-cmd">{cmdText}</span>
+                        {!expanded && firstOut && <span className="console-preview">{firstOut}</span>}
+                      </div>
+                      {expanded && <pre className="console-output">{entry.output.trim() || "（无输出）"}</pre>}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
-          {renderConsole()}
-        </div>
-      )}
+        )}
 
-      {menu && (
-        <>
-          <div
-            className="click-catcher"
-            onClick={() => setMenu(null)}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setMenu(null);
+        {/* Bottom status bar: the ONE and ONLY console toggle lives here */}
+        <footer className="status-bar">
+          {activeRoot ? (
+            <>
+              <button
+                className="status-item btn-reset"
+                title="切换到提交视图查看更改"
+                onClick={() => sendRepoCommand({ root: activeRoot, action: "view", value: "commit" })}
+              >
+                <span>分支：{activeSummary?.detached ? "游离状态" : activeSummary?.branch ?? "…"}</span>
+                {(activeSummary?.ahead ?? 0) > 0 && <span className="status-meta">领先 {activeSummary!.ahead}</span>}
+                {(activeSummary?.behind ?? 0) > 0 && <span className="status-meta">落后 {activeSummary!.behind}</span>}
+              </button>
+              <span className="status-sep">|</span>
+              <button
+                className="status-item btn-reset"
+                title="打开提交视图"
+                onClick={() => sendRepoCommand({ root: activeRoot, action: "view", value: "commit" })}
+              >
+                {(activeSummary?.changes ?? 0) > 0 ? `${activeSummary!.changes} 个未提交更改` : "工作区干净"}
+              </button>
+              {activeSummary?.operation && (
+                <>
+                  <span className="status-sep">|</span>
+                  <span className="status-warn">正在{operationLabel(activeSummary.operation)}</span>
+                </>
+              )}
+              <span className="status-path" title={activeRoot}>
+                {shortenPath(activeRoot)}
+              </span>
+            </>
+          ) : (
+            <span className="status-item">就绪</span>
+          )}
+          <div className="spacer" />
+          <button className="status-item btn-reset" title="键盘快捷键 (⌘/)" onClick={() => setShortcutsOpen(true)}>
+            <Icon name="keyboard" size={13} />
+            <span>快捷键</span>
+          </button>
+          <button
+            className={`status-item status-console-btn btn-reset ${consoleOpen ? "active" : ""}`}
+            title="显示 / 隐藏 Git 命令控制台 (⌘J)"
+            onClick={() => setConsoleOpen((v) => !v)}
+          >
+            <Icon name="terminal" size={13} />
+            <span>控制台</span>
+          </button>
+        </footer>
+
+        <ContextMenu menu={menu} onClose={() => setMenu(null)} />
+        {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
+        {openRepoTarget !== null && (
+          <OpenRepoModal
+            initialTarget={openRepoTarget}
+            recent={recent}
+            onClose={() => setOpenRepoTarget(null)}
+            onOpen={async (root, target) => {
+              if (target === "new") await openInNewWindow(root);
+              else await openInCurrentWindow(root);
             }}
           />
-          <div
-            className="context-menu"
-            style={{
-              left: Math.min(menu.x, window.innerWidth - 250),
-              top: Math.min(menu.y, Math.max(8, window.innerHeight - menu.items.length * 32 - 20)),
-            }}
-          >
-            {menu.items.map((it, i) =>
-              it.separator ? (
-                <div key={i} className="menu-sep" />
-              ) : (
-                <button
-                  key={i}
-                  className={`context-item ${it.danger ? "danger" : ""}`}
-                  onClick={() => {
-                    const fn = it.action;
-                    setMenu(null);
-                    fn?.();
-                  }}
-                >
-                  {it.label}
-                </button>
-              )
-            )}
+        )}
+
+        {toasts.length > 0 && (
+          <div className="toast-stack">
+            {toasts.map((t) => (
+              <div
+                key={t.id}
+                className={`toast ${t.kind}`}
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+              >
+                <span className="toast-icon">
+                  {t.kind === "ok" ? "✓" : t.kind === "error" ? "✕" : "ℹ"}
+                </span>
+                <span className="toast-text">{t.text}</span>
+              </div>
+            ))}
           </div>
-        </>
-      )}
-
-      {prompt && (
-        <PromptModal
-          title={prompt.title}
-          label={prompt.label}
-          initial={prompt.initial}
-          placeholder={prompt.placeholder}
-          confirmLabel={prompt.confirmLabel}
-          allowEmpty={prompt.allowEmpty}
-          onSubmit={prompt.onSubmit}
-          onCancel={() => setPrompt(null)}
-        />
-      )}
-
-      {conflictFile && root && (
-        <ConflictModal
-          repoRoot={root}
-          file={conflictFile}
-          onClose={() => setConflictFile(null)}
-          onResolved={() => {
-            setConflictFile(null);
-            refresh();
-          }}
-          showToast={showToast}
-        />
-      )}
-
-      {toast && (
-        <div className={`toast ${toast.kind}`} onClick={() => setToast(null)} title="点击关闭">
-          <span className="toast-text">{toast.text}</span>
-        </div>
-      )}
-    </div>
+        )}
+      </div>
+    </ToastContext.Provider>
   );
-}
-
-function statusClassFromCode(code: string): string {
-  switch (code.toUpperCase()) {
-    case "A":
-    case "R":
-    case "C":
-      return "added";
-    case "D":
-      return "deleted";
-    case "U":
-      return "conflict";
-    default:
-      return "modified";
-  }
 }

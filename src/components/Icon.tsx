@@ -12,6 +12,7 @@ export type IconName =
   | "log"
   | "branch"
   | "stash"
+  | "worktree"
   | "terminal"
   | "refresh"
   | "fetch"
@@ -19,11 +20,29 @@ export type IconName =
   | "push"
   | "chevron-down"
   | "chevron-right"
+  | "chevron-up"
+  | "chevron-left"
   | "close"
   | "check"
   | "folder"
   | "warning"
-  | "dot";
+  | "dot"
+  | "window"
+  | "plus"
+  | "more"
+  | "external"
+  | "split"
+  | "unified"
+  | "tree"
+  | "flat"
+  | "copy"
+  | "search"
+  | "lock"
+  | "unlock"
+  | "tag"
+  | "keyboard"
+  | "layout-v"
+  | "layout-h";
 
 const paths: Record<IconName, ReactElement> = {
   commit: (
@@ -47,6 +66,14 @@ const paths: Record<IconName, ReactElement> = {
       <circle cx="6.5" cy="19" r="2.2" />
       <circle cx="17.5" cy="8" r="2.2" />
       <path d="M6.5 7.2v9.6M17.5 10.2v1.3c0 2.1-1.7 3.8-3.8 3.8H6.5" />
+    </>
+  ),
+  worktree: (
+    <>
+      <rect x="3" y="3.5" width="6" height="6" rx="1.5" />
+      <rect x="15" y="3.5" width="6" height="6" rx="1.5" />
+      <rect x="9" y="14.5" width="6" height="6" rx="1.5" />
+      <path d="M6 9.5v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-2M12 13.5v1" />
     </>
   ),
   stash: (
@@ -87,6 +114,8 @@ const paths: Record<IconName, ReactElement> = {
   ),
   "chevron-down": <path d="m6 9 6 6 6-6" />,
   "chevron-right": <path d="m9 6 6 6-6 6" />,
+  "chevron-up": <path d="m6 15 6-6 6 6" />,
+  "chevron-left": <path d="m15 6-6 6 6 6" />,
   close: <path d="M6 6l12 12M18 6 6 18" />,
   check: <path d="m4.5 12.5 5 5 10-11" />,
   folder: (
@@ -99,6 +128,95 @@ const paths: Record<IconName, ReactElement> = {
     </>
   ),
   dot: <circle cx="12" cy="12" r="4" fill="currentColor" stroke="none" />,
+  window: (
+    <>
+      <rect x="3" y="3.5" width="13" height="13" rx="2" />
+      <path d="M3 7.5h13" />
+      <path d="M9.5 20.5h9.5a2 2 0 0 0 2-2V9" />
+    </>
+  ),
+  plus: <path d="M12 5v14M5 12h14" />,
+  more: (
+    <>
+      <circle cx="5.5" cy="12" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.3" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.3" fill="currentColor" stroke="none" />
+    </>
+  ),
+  external: (
+    <>
+      <path d="M14 4h6v6M20 4l-9 9" />
+      <path d="M19 13.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4.5" />
+    </>
+  ),
+  split: (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M12 4v16" />
+    </>
+  ),
+  unified: (
+    <>
+      <rect x="4" y="4" width="16" height="16" rx="2" />
+      <path d="M7.5 8.5h9M7.5 12h9M7.5 15.5h6" />
+    </>
+  ),
+  tree: (
+    <>
+      <path d="M5 4v16M5 9h6M9 9v6h7M9 15h6" />
+      <circle cx="16" cy="15" r="1.2" fill="currentColor" stroke="none" />
+      <circle cx="14" cy="9" r="1.2" fill="currentColor" stroke="none" />
+    </>
+  ),
+  flat: <path d="M4 6h16M4 12h16M4 18h11" />,
+  copy: (
+    <>
+      <rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2" />
+      <path d="M15.5 5.5V5a1.5 1.5 0 0 0-1.5-1.5H5A1.5 1.5 0 0 0 3.5 5v9A1.5 1.5 0 0 0 5 15.5h.5" />
+    </>
+  ),
+  search: (
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="m15.5 15.5 4.5 4.5" />
+    </>
+  ),
+  lock: (
+    <>
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" />
+    </>
+  ),
+  unlock: (
+    <>
+      <rect x="4.5" y="10.5" width="15" height="10" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 7.8-1.3" />
+    </>
+  ),
+  tag: (
+    <>
+      <path d="M3.5 12V4.5H11l9.5 9.5-7 7L3.5 12Z" />
+      <circle cx="8" cy="8" r="1.2" />
+    </>
+  ),
+  keyboard: (
+    <>
+      <rect x="2.5" y="5.5" width="19" height="13" rx="2" />
+      <path d="M6 9.5h1M9.5 9.5h1M13 9.5h1M16.5 9.5h1M6.5 14.5h11" />
+    </>
+  ),
+  "layout-v": (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M10 4v16" />
+    </>
+  ),
+  "layout-h": (
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M3 11h18" />
+    </>
+  ),
 };
 
 export function Icon({ name, size = 16, className, style }: IconProps) {
@@ -116,7 +234,7 @@ export function Icon({ name, size = 16, className, style }: IconProps) {
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      {paths[name]}
+      {paths[name] ?? paths.dot}
     </svg>
   );
 }

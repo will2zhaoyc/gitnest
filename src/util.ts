@@ -1,3 +1,5 @@
+import type { StatusEntry } from "./api";
+
 export function timeAgo(ts: number): string {
   const diff = Math.max(0, Date.now() / 1000 - ts);
   if (diff < 60) return "刚刚";
@@ -22,6 +24,10 @@ export function splitPath(p: string): { dir: string; name: string } {
   return { dir: p.slice(0, i + 1), name: p.slice(i + 1) };
 }
 
+export function baseName(p: string): string {
+  return splitPath(p.replace(/\/$/, "")).name;
+}
+
 export function statusLetter(e: { index: string; worktree: string; conflict: boolean; kind: string }): string {
   if (e.conflict) return "!";
   if (e.kind === "untracked") return "?";
@@ -29,27 +35,308 @@ export function statusLetter(e: { index: string; worktree: string; conflict: boo
   return pick(e.worktree) || pick(e.index) || "M";
 }
 
-export function firstLine(s: string): string {
-  const lines = s
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-  // Skip porcelain-style status lines like "M\tREADME.md" emitted by checkout/merge.
-  const meaningful = lines.find((l) => !/^[MADRCU?!]{1,2}\s/.test(l));
-  return meaningful ?? lines[0] ?? "";
+export function statusBadgeClass(code: string): string {
+  switch (code.toUpperCase()) {
+    case "A":
+    case "R":
+    case "C":
+      return "added";
+    case "D":
+      return "deleted";
+    case "U":
+    case "!":
+      return "conflict";
+    case "?":
+      return "untracked";
+    default:
+      return "modified";
+  }
+}
+
+export function statusCodeLabel(code: string): string {
+  switch (code.toUpperCase()) {
+    case "M":
+      return "已修改";
+    case "A":
+      return "新增";
+    case "D":
+      return "已删除";
+    case "R":
+      return "已重命名";
+    case "C":
+      return "已复制";
+    case "?":
+      return "未跟踪";
+    case "!":
+    case "U":
+      return "存在冲突";
+    default:
+      return "已修改";
+  }
+}
+
+export function isStagedEntry(e: StatusEntry): boolean {
+  return !e.conflict && e.kind !== "untracked" && e.index !== "." && e.index !== " ";
+}
+
+export function isUnstagedEntry(e: StatusEntry): boolean {
+  return !e.conflict && (e.kind === "untracked" || (e.worktree !== "." && e.worktree !== " "));
 }
 
 export function operationLabel(op: string | null): string {
   switch (op) {
     case "merge":
-      return "Merge";
+      return "合并";
     case "rebase":
-      return "Rebase";
+      return "变基";
     case "cherry-pick":
-      return "Cherry-Pick";
+      return "拣选";
     case "revert":
-      return "Revert";
+      return "还原";
     default:
       return op ?? "";
   }
+}
+
+export function errorMessage(e: unknown): string {
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object" && "message" in e) return String((e as { message: unknown }).message);
+  return String(e);
+}
+
+function hasChinese(s: string): boolean {
+  return /[\u4e00-\u9fff]/.test(s);
+}
+
+export function cleanErrorText(e: unknown, label = "操作失败"): string {
+  const raw = errorMessage(e).trim();
+  if (!raw) return `${label}：请查看控制台了解详情`;
+  if (hasChinese(raw)) {
+    // Strip common OS-level English suffixes appended to Chinese messages only if purely English tail
+    return raw.replace(/\s*\(os error \d+\)/g, "");
+  }
+  const s = raw.toLowerCase();
+  if (s.includes("not a git repository")) return "此目录不是 Git 仓库";
+  if (s.includes("no such file") || s.includes("not found")) return `${label}：路径或文件不存在`;
+  if (s.includes("permission denied") || s.includes("operation not permitted")) return `${label}：没有访问权限`;
+  return friendlyFailure(label, raw, "");
+}
+
+export function friendlyFailure(label: string, output: string, friendly: string): string {
+  if (friendly && friendly.trim() && hasChinese(friendly)) return friendly.trim();
+  const s = `${output}\n${friendly}`.toLowerCase();
+  if (s.includes("non-fast-forward") || s.includes("non-fastforward") || s.includes("fetch first") || s.includes("rejected"))
+    return `${label}被拒绝：远程分支有你本地没有的新提交，请先「拉取」合并远程更新后再推送`;
+  if (s.includes("no remote repository") || s.includes("no configured push destination") || s.includes("does not appear to be a git repository") || s.includes("could not read from remote"))
+    return `${label}失败：远程地址不可达或尚未配置远程仓库，请在控制台查看详情`;
+  if (s.includes("authentication failed") || s.includes("could not read username") || s.includes("permission denied"))
+    return `${label}失败：远程认证未通过，请检查密钥或账号权限`;
+  if (s.includes("conflict") || s.includes("automatic merge failed") || s.includes("merge conflict"))
+    return `${label}产生了合并冲突，请在提交页解决冲突后继续`;
+  if (s.includes("nothing to commit") || s.includes("no changes added to commit"))
+    return `没有可提交的内容`;
+  if (s.includes("already exists"))
+    return `${label}失败：目标名称已存在`;
+  if (s.includes("uncommitted changes") || s.includes("would be overwritten"))
+    return `${label}失败：本地有未提交的修改会被覆盖，请先提交或储藏这些更改`;
+  if (s.includes("upstream branch") || s.includes("no tracking information"))
+    return `${label}失败：当前分支尚未关联上游分支`;
+  return `${label}未成功，具体输出请打开底部「控制台」查看`;
+}
+
+// ---------------------------------------------------------------------------
+// Diff parsing, hunk extraction and side-by-side layout
+// ---------------------------------------------------------------------------
+
+export interface DiffLine {
+  kind: "add" | "del" | "ctx" | "note";
+  text: string;
+  oldNo?: number;
+  newNo?: number;
+}
+
+export interface DiffHunk {
+  header: string;
+  lines: DiffLine[];
+}
+
+export interface DiffSection {
+  preamble: string[];
+  hunks: DiffHunk[];
+}
+
+export interface ParsedDiff {
+  sections: DiffSection[];
+  add: number;
+  del: number;
+  truncated: boolean;
+}
+
+const MAX_PARSE_LINES = 5000;
+
+export function parseDiff(text: string): ParsedDiff {
+  const rawLines = text.split("\n");
+  const truncated = rawLines.length > MAX_PARSE_LINES;
+  const lines = truncated ? rawLines.slice(0, MAX_PARSE_LINES) : rawLines;
+  const sections: DiffSection[] = [];
+  let cur: DiffSection | null = null;
+  let hunk: DiffHunk | null = null;
+  let oldNo = 0;
+  let newNo = 0;
+  let add = 0;
+  let del = 0;
+
+  const ensureSection = (): DiffSection => {
+    if (!cur) {
+      cur = { preamble: [], hunks: [] };
+      sections.push(cur);
+    }
+    return cur;
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      cur = { preamble: [line], hunks: [] };
+      sections.push(cur);
+      hunk = null;
+      continue;
+    }
+    const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+    if (m) {
+      oldNo = parseInt(m[1], 10);
+      newNo = parseInt(m[2], 10);
+      hunk = { header: line, lines: [] };
+      ensureSection().hunks.push(hunk);
+      continue;
+    }
+    if (!hunk) {
+      if (line.trim().length > 0) ensureSection().preamble.push(line);
+      continue;
+    }
+    if (line.startsWith("+")) {
+      hunk.lines.push({ kind: "add", text: line.slice(1), newNo: newNo++ });
+      add++;
+    } else if (line.startsWith("-")) {
+      hunk.lines.push({ kind: "del", text: line.slice(1), oldNo: oldNo++ });
+      del++;
+    } else if (line.startsWith(" ")) {
+      hunk.lines.push({ kind: "ctx", text: line.slice(1), oldNo: oldNo++, newNo: newNo++ });
+    } else if (line.startsWith("\\")) {
+      hunk.lines.push({ kind: "note", text: line });
+    } else if (line === "") {
+      // trailing newline artifact
+    } else {
+      hunk.lines.push({ kind: "ctx", text: line, oldNo: oldNo++, newNo: newNo++ });
+    }
+  }
+
+  return {
+    sections: sections.filter((s) => s.preamble.length > 0 || s.hunks.length > 0),
+    add,
+    del,
+    truncated,
+  };
+}
+
+function isFileHeaderLine(l: string): boolean {
+  return (
+    l.startsWith("diff --git ") ||
+    l.startsWith("--- ") ||
+    l.startsWith("+++ ") ||
+    l.startsWith("new file") ||
+    l.startsWith("deleted file") ||
+    l.startsWith("old mode") ||
+    l.startsWith("new mode") ||
+    l.startsWith("similarity ") ||
+    l.startsWith("rename from ") ||
+    l.startsWith("rename to ")
+  );
+}
+
+export function buildHunkPatch(section: DiffSection, hunkIndices: number[]): string {
+  const headerLines = section.preamble.filter(isFileHeaderLine);
+  const lines: string[] = [...headerLines];
+  section.hunks.forEach((h, i) => {
+    if (!hunkIndices.includes(i)) return;
+    lines.push(h.header);
+    for (const l of h.lines) {
+      if (l.kind === "note") lines.push(l.text);
+      else if (l.kind === "add") lines.push(`+${l.text}`);
+      else if (l.kind === "del") lines.push(`-${l.text}`);
+      else lines.push(` ${l.text}`);
+    }
+  });
+  return lines.join("\n") + "\n";
+}
+
+export interface SideBySideRow {
+  kind: "ctx" | "change";
+  left: DiffLine | null;
+  right: DiffLine | null;
+}
+
+export function buildSideBySide(hunk: DiffHunk): SideBySideRow[] {
+  const out: SideBySideRow[] = [];
+  let i = 0;
+  while (i < hunk.lines.length) {
+    const l = hunk.lines[i];
+    if (l.kind === "note") {
+      out.push({ kind: "ctx", left: l, right: l });
+      i++;
+      continue;
+    }
+    if (l.kind === "ctx") {
+      out.push({ kind: "ctx", left: l, right: l });
+      i++;
+      continue;
+    }
+    const dels: DiffLine[] = [];
+    const adds: DiffLine[] = [];
+    while (i < hunk.lines.length && hunk.lines[i].kind !== "ctx" && hunk.lines[i].kind !== "note") {
+      const cur = hunk.lines[i];
+      if (cur.kind === "del") dels.push(cur);
+      else adds.push(cur);
+      i++;
+    }
+    const n = Math.max(dels.length, adds.length);
+    for (let k = 0; k < n; k++) {
+      out.push({ kind: "change", left: dels[k] ?? null, right: adds[k] ?? null });
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Directory tree for commit view (IDEA-style collapsible folders)
+// ---------------------------------------------------------------------------
+
+export interface DirGroup {
+  dir: string; // "" for root-level files, otherwise full path like "src/components"
+  label: string;
+  files: StatusEntry[];
+}
+
+export function groupByDirectory(entries: StatusEntry[]): DirGroup[] {
+  const map = new Map<string, StatusEntry[]>();
+  for (const e of entries) {
+    const { dir } = splitPath(e.path);
+    const key = dir.replace(/\/$/, "");
+    if (!map.has(key)) map.set(key, []);
+    map.get(key)!.push(e);
+  }
+  return Array.from(map.entries())
+    .sort(([a], [b]) => {
+      if (a === "") return -1;
+      if (b === "") return 1;
+      return a.localeCompare(b);
+    })
+    .map(([dir, files]) => ({
+      dir,
+      label: dir === "" ? "根目录" : `${dir.split("/").pop()}/`,
+      files: files.slice().sort((a, b) => a.path.localeCompare(b.path)),
+    }));
+}
+
+export function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
 }

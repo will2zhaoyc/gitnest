@@ -68,7 +68,7 @@ export function PromptModal({
             }}
           />
         </div>
-        <footer className="modal-foot">
+        <footer className="modal-foot right">
           <button onClick={onCancel}>取消</button>
           <button className="primary" disabled={!allowEmpty && !value.trim()} onClick={submit}>
             {confirmLabel}
